@@ -351,17 +351,51 @@ export function p2pUpdateLocalProfile(user: PublicUser) {
   p2pPublishHeartbeat(user);
 }
 
+let localBeatSeq = Date.now();
+
 export function p2pPublishHeartbeat(user: PublicUser) {
   try {
     const gun = getGun();
     if (!gun) return;
-    gun.get(gunNamespace).get('users').get(user.username).put({
+    const now = Date.now();
+    localBeatSeq = Math.max(localBeatSeq + 1, now);
+    const payload = {
       username: user.username,
       displayName: user.displayName,
       avatarColor: user.avatarColor,
       bio: user.bio || '',
-      lastSeen: Date.now(),
-    });
+      createdAt: user.createdAt || now,
+      lastSeen: now,
+      beatSeq: localBeatSeq,
+      status: 'online',
+    };
+    const root = gun.get(gunNamespace);
+    root.get('users').get(user.username).put(payload);
+    // Dedicated lightweight live presence node so cloned apps & fresh peers discover online users fast
+    root.get('online_now').get(user.username).put(payload);
+  } catch {
+    // ignore
+  }
+}
+
+export function p2pPublishOffline(user: PublicUser) {
+  try {
+    const gun = getGun();
+    if (!gun) return;
+    const now = Date.now();
+    localBeatSeq = Math.max(localBeatSeq + 1, now);
+    const payload = {
+      username: user.username,
+      displayName: user.displayName,
+      avatarColor: user.avatarColor,
+      bio: user.bio || '',
+      lastSeen: now,
+      beatSeq: localBeatSeq,
+      status: 'offline',
+    };
+    const root = gun.get(gunNamespace);
+    root.get('users').get(user.username).put(payload);
+    root.get('online_now').get(user.username).put(payload);
   } catch {
     // ignore
   }
@@ -377,26 +411,120 @@ export function p2pGetLocalPublicUsers(): PublicUser[] {
     bio: r.bio || '',
     createdAt: r.createdAt,
     lastSeen: r.lastSeen,
-    isOnline: now - r.lastSeen < 60_000,
+    isOnline: now - r.lastSeen < 75_000,
   }));
+}
+
+function parseGunUserRecord(data: Record<string, unknown> | undefined): PublicUser | null {
+  if (!data || typeof data.username !== 'string' || !data.username.trim()) return null;
+  const lastSeen = typeof data.lastSeen === 'number' ? data.lastSeen : 0;
+  const status = data.status === 'offline' ? 'offline' : 'online';
+  const beatSeq = typeof data.beatSeq === 'number' ? data.beatSeq : lastSeen;
+  const isRecent = Date.now() - lastSeen < 75_000;
+  return {
+    username: data.username.trim().toLowerCase(),
+    displayName: typeof data.displayName === 'string' && data.displayName ? data.displayName : data.username,
+    avatarColor: typeof data.avatarColor === 'string' && data.avatarColor ? data.avatarColor : '#0F766E',
+    bio: typeof data.bio === 'string' ? data.bio : '',
+    createdAt: typeof data.createdAt === 'number' ? data.createdAt : lastSeen,
+    lastSeen,
+    beatSeq,
+    status,
+    isOnline: status !== 'offline' && isRecent,
+  };
 }
 
 export function p2pSubscribeUsers(onUser: (user: PublicUser) => void): () => void {
   try {
     const gun = getGun();
     if (!gun) return () => undefined;
-    const node = gun.get(gunNamespace).get('users');
+    const root = gun.get(gunNamespace);
+    const usersNode = root.get('users');
+    const onlineNode = root.get('online_now');
+
+    const handleRecord = (data: Record<string, unknown> | undefined) => {
+      const parsed = parseGunUserRecord(data);
+      if (parsed) onUser(parsed);
+    };
+
+    usersNode.map().on(handleRecord);
+    onlineNode.map().on(handleRecord);
+
+    return () => {
+      try { usersNode.map().off(); } catch { /* ignore */ }
+      try { onlineNode.map().off(); } catch { /* ignore */ }
+    };
+  } catch {
+    return () => undefined;
+  }
+}
+
+export function p2pForceRefreshUsers(onUser: (user: PublicUser) => void) {
+  try {
+    const gun = getGun();
+    if (!gun) return;
+    const root = gun.get(gunNamespace);
+    root.get('online_now').map().once((data: unknown) => {
+      const parsed = parseGunUserRecord(data as Record<string, unknown> | undefined);
+      if (parsed) onUser(parsed);
+    });
+    root.get('users').map().once((data: unknown) => {
+      const parsed = parseGunUserRecord(data as Record<string, unknown> | undefined);
+      if (parsed) onUser(parsed);
+    });
+  } catch {
+    // ignore
+  }
+}
+
+export interface DmInboxPing {
+  roomId: string;
+  sender: string;
+  senderName: string;
+  senderColor: string;
+  preview: string;
+  timestamp: number;
+}
+
+export function p2pNotifyDmInbox(recipientUsername: string, ping: DmInboxPing) {
+  try {
+    const gun = getGun();
+    if (!gun) return;
+    const key = recipientUsername.trim().toLowerCase();
+    if (!key) return;
+    gun.get(gunNamespace).get('inbox').get(key).get(ping.roomId).put({
+      roomId: ping.roomId,
+      sender: ping.sender,
+      senderName: ping.senderName,
+      senderColor: ping.senderColor,
+      preview: ping.preview.slice(0, 120),
+      timestamp: ping.timestamp,
+    });
+  } catch {
+    // ignore
+  }
+}
+
+export function p2pSubscribeDmInbox(
+  myUsername: string,
+  onPing: (ping: DmInboxPing) => void
+): () => void {
+  try {
+    const gun = getGun();
+    if (!gun) return () => undefined;
+    const key = myUsername.trim().toLowerCase();
+    if (!key) return () => undefined;
+    const node = gun.get(gunNamespace).get('inbox').get(key);
     node.map().on((data) => {
-      if (!data || typeof data.username !== 'string') return;
-      const lastSeen = typeof data.lastSeen === 'number' ? data.lastSeen : 0;
-      onUser({
-        username: data.username,
-        displayName: typeof data.displayName === 'string' ? data.displayName : data.username,
-        avatarColor: typeof data.avatarColor === 'string' ? data.avatarColor : '#0F766E',
-        bio: typeof data.bio === 'string' ? data.bio : '',
-        createdAt: typeof data.createdAt === 'number' ? data.createdAt : lastSeen,
-        lastSeen,
-        isOnline: Date.now() - lastSeen < 60_000,
+      if (!data || typeof data.roomId !== 'string' || typeof data.sender !== 'string') return;
+      if (data.sender === key) return;
+      onPing({
+        roomId: data.roomId,
+        sender: data.sender,
+        senderName: typeof data.senderName === 'string' ? data.senderName : data.sender,
+        senderColor: typeof data.senderColor === 'string' ? data.senderColor : '#0F766E',
+        preview: typeof data.preview === 'string' ? data.preview : '',
+        timestamp: typeof data.timestamp === 'number' ? data.timestamp : Date.now(),
       });
     });
     return () => {

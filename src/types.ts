@@ -6,6 +6,8 @@ export interface PublicUser {
   createdAt: number;
   lastSeen: number;
   isOnline: boolean;
+  beatSeq?: number;
+  status?: 'online' | 'offline';
 }
 
 export type RoomType = 'global' | 'group' | 'dm';
@@ -149,4 +151,11 @@ export function formatDateDivider(ts: number): string {
     day: 'numeric',
     year: d.getFullYear() !== now.getFullYear() ? 'numeric' : undefined,
   });
+}
+
+export function formatCompactCount(count: number): string {
+  if (count >= 10_000_000) return `${(count / 10_000_000).toFixed(count % 10_000_000 === 0 ? 0 : 1)}Cr`;
+  if (count >= 100_000) return `${(count / 100_000).toFixed(count % 100_000 === 0 ? 0 : 1)}L`;
+  if (count >= 1_000) return `${(count / 1_000).toFixed(count % 1_000 === 0 ? 0 : 1)}K`;
+  return String(Math.max(0, count));
 }

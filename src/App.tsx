@@ -14,13 +14,17 @@ import {
   broadcastToGunMesh,
   initGunMesh,
   loadRelayPeers,
+  p2pForceRefreshUsers,
   p2pGetLocalPublicUsers,
   p2pLoadMessagesMap,
   p2pLoadRooms,
+  p2pNotifyDmInbox,
   p2pPublishGroup,
   p2pPublishHeartbeat,
+  p2pPublishOffline,
   p2pSaveMessagesMap,
   p2pSaveRooms,
+  p2pSubscribeDmInbox,
   p2pSubscribeGroups,
   p2pSubscribeUsers,
   p2pUpdateLocalProfile,
@@ -119,6 +123,8 @@ export default function App() {
   const typingTimeoutsRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const showCreateGroupRef = useRef(showCreateGroup);
   const showSettingsRef = useRef(showSettings);
+  const peerBeatSeqRef = useRef<Map<string, number>>(new Map());
+  const peerLocalSeenAtRef = useRef<Map<string, number>>(new Map());
 
   activeRoomRef.current = activeRoomId;
   mutedRef.current = muted;
@@ -441,7 +447,57 @@ export default function App() {
     };
   }, [upsertMessage]);
 
-  // Decentralized Gun.js presence heartbeat, user directory & public group sync
+  const mergeIncomingUser = useCallback((remoteUser: PublicUser) => {
+    const meUsername = sessionRef.current?.user.username;
+    const isMe = remoteUser.username === meUsername;
+    const now = Date.now();
+    const incomingSeq = remoteUser.beatSeq || remoteUser.lastSeen || 0;
+    const prevSeq = peerBeatSeqRef.current.get(remoteUser.username) || 0;
+
+    if (remoteUser.status === 'offline') {
+      peerLocalSeenAtRef.current.delete(remoteUser.username);
+    } else if (incomingSeq > prevSeq && remoteUser.lastSeen > 0) {
+      peerBeatSeqRef.current.set(remoteUser.username, incomingSeq);
+      // Mark local receipt timestamp whenever a fresh heartbeat arrives (fixes phone clock skew!)
+      peerLocalSeenAtRef.current.set(remoteUser.username, now);
+    } else if (!peerLocalSeenAtRef.current.has(remoteUser.username) && now - remoteUser.lastSeen < 75_000) {
+      peerLocalSeenAtRef.current.set(remoteUser.username, now);
+    }
+
+    const localSeenAt = peerLocalSeenAtRef.current.get(remoteUser.username) || 0;
+    const computedOnline = isMe
+      ? true
+      : remoteUser.status !== 'offline' &&
+        (now - localSeenAt < 75_000 || now - remoteUser.lastSeen < 75_000);
+
+    const normalizedUser: PublicUser = {
+      ...remoteUser,
+      lastSeen: Math.max(remoteUser.lastSeen, localSeenAt),
+      isOnline: computedOnline,
+    };
+
+    dbPutUser(normalizedUser);
+    setUsers((prev) => {
+      const idx = prev.findIndex((u) => u.username === normalizedUser.username);
+      if (idx === -1) return [...prev, normalizedUser];
+      const existing = prev[idx];
+      const lastSeen = Math.max(existing.lastSeen, normalizedUser.lastSeen);
+      const next = [...prev];
+      next[idx] = {
+        ...existing,
+        ...normalizedUser,
+        lastSeen,
+        isOnline: isMe
+          ? true
+          : normalizedUser.status !== 'offline' &&
+            (now - (peerLocalSeenAtRef.current.get(normalizedUser.username) || 0) < 75_000 ||
+              now - lastSeen < 75_000),
+      };
+      return next;
+    });
+  }, []);
+
+  // Decentralized Gun.js presence heartbeat, user directory, DM inbox & public group sync
   useEffect(() => {
     if (!session) return;
 
@@ -460,46 +516,48 @@ export default function App() {
       p2pPublishHeartbeat(sessionRef.current.user);
       broadcastRef.current?.postMessage({
         type: 'user:heartbeat',
-        user: { ...sessionRef.current.user, isOnline: true, lastSeen: Date.now() },
+        user: { ...sessionRef.current.user, isOnline: true, status: 'online', lastSeen: Date.now() },
       });
     };
 
     sendHeartbeat();
-    const heartbeat = setInterval(sendHeartbeat, 20000);
+    // Second burst right after Gun WebSocket relay finishes connecting
+    const earlyBurst = setTimeout(sendHeartbeat, 2500);
+    const heartbeat = setInterval(sendHeartbeat, 12000);
+
+    const handleResume = () => {
+      if (document.visibilityState === 'visible') {
+        sendHeartbeat();
+        p2pForceRefreshUsers(mergeIncomingUser);
+      }
+    };
+    const handleUnload = () => {
+      if (sessionRef.current?.user) {
+        p2pPublishOffline(sessionRef.current.user);
+      }
+    };
+    document.addEventListener('visibilitychange', handleResume);
+    window.addEventListener('online', handleResume);
+    window.addEventListener('pagehide', handleUnload);
 
     const presenceSweep = setInterval(() => {
       const now = Date.now();
       setUsers((prev) =>
-        prev.map((u) => ({
-          ...u,
-          isOnline:
-            u.username === sessionRef.current?.user.username
-              ? true
-              : now - u.lastSeen < 60_000,
-        }))
+        prev.map((u) => {
+          const localSeenAt = peerLocalSeenAtRef.current.get(u.username) || 0;
+          return {
+            ...u,
+            isOnline:
+              u.username === sessionRef.current?.user.username
+                ? true
+                : u.status !== 'offline' &&
+                  (now - localSeenAt < 75_000 || now - u.lastSeen < 75_000),
+          };
+        })
       );
-    }, 15000);
+    }, 10000);
 
-    const unsubUsers = p2pSubscribeUsers((remoteUser) => {
-      dbPutUser(remoteUser);
-      setUsers((prev) => {
-        const idx = prev.findIndex((u) => u.username === remoteUser.username);
-        if (idx === -1) return [...prev, remoteUser];
-        const existing = prev[idx];
-        const lastSeen = Math.max(existing.lastSeen, remoteUser.lastSeen);
-        const next = [...prev];
-        next[idx] = {
-          ...existing,
-          ...remoteUser,
-          lastSeen,
-          isOnline:
-            remoteUser.username === sessionRef.current?.user.username
-              ? true
-              : Date.now() - lastSeen < 60_000,
-        };
-        return next;
-      });
-    });
+    const unsubUsers = p2pSubscribeUsers(mergeIncomingUser);
 
     const unsubGroups = p2pSubscribeGroups((remoteRoom) => {
       if (remoteRoom.isPrivate && !remoteRoom.members.includes(session.user.username)) return;
@@ -507,26 +565,89 @@ export default function App() {
       setRooms((prev) => (prev.some((r) => r.id === remoteRoom.id) ? prev : [...prev, remoteRoom]));
     });
 
+    // Live DM Inbox so direct messages from ANY online user/clone arrive immediately
+    const unsubInbox = p2pSubscribeDmInbox(session.user.username, (ping) => {
+      setRooms((prev) => {
+        if (prev.some((r) => r.id === ping.roomId)) {
+          return prev.map((r) =>
+            r.id === ping.roomId && ping.timestamp >= (r.lastMessageAt || 0)
+              ? {
+                  ...r,
+                  lastMessageAt: ping.timestamp,
+                  lastMessagePreview: ping.preview || r.lastMessagePreview,
+                  lastMessageSender: ping.senderName,
+                }
+              : r
+          );
+        }
+        const dmRoom: ChatRoom = {
+          id: ping.roomId,
+          type: 'dm',
+          name: `${session.user.username} & ${ping.sender}`,
+          description: 'Direct private chat',
+          avatarColor: ping.senderColor || '#0F766E',
+          isPrivate: true,
+          createdBy: ping.sender,
+          members: [session.user.username, ping.sender].sort(),
+          createdAt: ping.timestamp,
+          lastMessageAt: ping.timestamp,
+          lastMessagePreview: ping.preview,
+          lastMessageSender: ping.senderName,
+        };
+        dbPutRoom(dmRoom);
+        return [...prev, dmRoom];
+      });
+    });
+
     return () => {
+      clearTimeout(earlyBurst);
       clearInterval(heartbeat);
       clearInterval(presenceSweep);
+      document.removeEventListener('visibilitychange', handleResume);
+      window.removeEventListener('online', handleResume);
+      window.removeEventListener('pagehide', handleUnload);
       unsubUsers();
       unsubGroups();
+      unsubInbox();
     };
-  }, [session?.token]);
+  }, [session?.token, mergeIncomingUser]);
 
-  // Subscribe Gun.js P2P mesh for Global Lounge + active room
+  // Subscribe Gun.js P2P mesh for Global Lounge + active room + recent DM rooms
+  const dmRoomIdsKey = rooms
+    .filter((r) => r.type === 'dm')
+    .sort((a, b) => (b.lastMessageAt || 0) - (a.lastMessageAt || 0))
+    .slice(0, 20)
+    .map((r) => r.id)
+    .join(',');
+
   useEffect(() => {
     if (!session) return;
+    const roomSet = new Set<string>([GLOBAL_ROOM_ID]);
+    if (activeRoomId) roomSet.add(activeRoomId);
+    if (dmRoomIdsKey) {
+      for (const id of dmRoomIdsKey.split(',')) {
+        if (id) roomSet.add(id);
+      }
+    }
     const unsubs: Array<() => void> = [];
-    unsubs.push(subscribeGunRoom(GLOBAL_ROOM_ID, upsertMessage));
-    if (activeRoomId && activeRoomId !== GLOBAL_ROOM_ID) {
-      unsubs.push(subscribeGunRoom(activeRoomId, upsertMessage));
+    for (const id of roomSet) {
+      unsubs.push(subscribeGunRoom(id, upsertMessage));
     }
     return () => {
       for (const fn of unsubs) fn();
     };
-  }, [activeRoomId, session?.token, upsertMessage]);
+  }, [activeRoomId, dmRoomIdsKey, session?.token, upsertMessage]);
+
+  const handleRefreshUsers = useCallback(() => {
+    if (sessionRef.current?.user) {
+      p2pPublishHeartbeat(sessionRef.current.user);
+      broadcastRef.current?.postMessage({
+        type: 'user:heartbeat',
+        user: { ...sessionRef.current.user, isOnline: true, status: 'online', lastSeen: Date.now() },
+      });
+    }
+    p2pForceRefreshUsers(mergeIncomingUser);
+  }, [mergeIncomingUser]);
 
   const handleSelectRoom = useCallback((roomId: string | null) => {
     setActiveRoomId(roomId);
@@ -571,6 +692,9 @@ export default function App() {
   }, []);
 
   const handleLogout = useCallback(() => {
+    if (sessionRef.current?.user) {
+      p2pPublishOffline(sessionRef.current.user);
+    }
     localStorage.removeItem(SESSION_KEY);
     setSession(null);
     setUnreadByRoom({});
@@ -645,6 +769,20 @@ export default function App() {
 
       if (onlineNow) {
         broadcastToGunMesh(message);
+        if (roomId.startsWith('dm:')) {
+          const members = roomId.slice(3).split('::');
+          const recipient = members.find((m) => m !== session.user.username);
+          if (recipient) {
+            p2pNotifyDmInbox(recipient, {
+              roomId,
+              sender: session.user.username,
+              senderName: session.user.displayName,
+              senderColor: session.user.avatarColor,
+              preview: message.text,
+              timestamp: message.timestamp,
+            });
+          }
+        }
       } else {
         dbEnqueueOutbox(message);
       }
@@ -911,6 +1049,7 @@ export default function App() {
         onAddMemberToGroup={handleAddMemberToGroup}
         onLeaveGroup={handleLeaveGroup}
         onOpenSettings={() => setShowSettings(true)}
+        onRefreshUsers={handleRefreshUsers}
         networkStatus={networkStatus}
         muted={muted}
         onToggleMute={() => setMuted((v) => !v)}

@@ -16,6 +16,7 @@ import {
   Pencil,
   Pin,
   Plus,
+  RefreshCw,
   Reply,
   Search,
   Send,
@@ -39,9 +40,12 @@ import {
   type ReplyRef,
   type ToastNotice,
   QUICK_REACTIONS,
+  formatCompactCount,
   formatDateDivider,
   formatLastSeen,
   formatMsgTime,
+  isValidUsername,
+  normalizeUsername,
 } from '../types';
 import { Avatar } from './Avatar';
 import { AudioBubble } from './AudioBubble';
@@ -49,7 +53,7 @@ import { useOnlineStatus, usePWAInstall } from '../lib/usePWAInstall';
 import { VoiceRecorder, compressImageFile, formatAudioDuration } from '../lib/media';
 import { nativeHaptic, nativeShareText } from '../lib/native';
 
-type SidebarTab = 'chats' | 'people' | 'groups';
+type SidebarTab = 'chats' | 'online' | 'groups';
 
 interface ChatWorkspaceProps {
   me: PublicUser;
@@ -84,6 +88,7 @@ interface ChatWorkspaceProps {
   onAddMemberToGroup: (roomId: string, username: string) => void;
   onLeaveGroup: (roomId: string) => void;
   onOpenSettings: () => void;
+  onRefreshUsers: () => void;
   networkStatus: NetworkStatus;
   muted: boolean;
   onToggleMute: () => void;
@@ -118,6 +123,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   onAddMemberToGroup,
   onLeaveGroup,
   onOpenSettings,
+  onRefreshUsers,
   networkStatus,
   muted,
   onToggleMute,
@@ -127,6 +133,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   onDismissToast,
 }) => {
   const [sidebarTab, setSidebarTab] = useState<SidebarTab>('chats');
+  const [peopleFilter, setPeopleFilter] = useState<'online' | 'all'>('online');
+  const [onlineLimit, setOnlineLimit] = useState(80);
+  const [offlineLimit, setOfflineLimit] = useState(40);
+  const [refreshingUsers, setRefreshingUsers] = useState(false);
   const [search, setSearch] = useState('');
   const [inChatSearchOpen, setInChatSearchOpen] = useState(false);
   const [inChatQuery, setInChatQuery] = useState('');
@@ -240,8 +250,13 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     [sortedRooms]
   );
 
+  const allOtherOnlineCount = useMemo(
+    () => users.filter((u) => u.username !== me.username && u.isOnline).length,
+    [users, me.username]
+  );
+
   const filteredPeople = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = search.trim().toLowerCase().replace(/^@+/, '');
     return users
       .filter((u) => u.username !== me.username)
       .filter((u) => {
@@ -253,12 +268,39 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       })
       .sort((a, b) => {
         if (a.isOnline !== b.isOnline) return a.isOnline ? -1 : 1;
-        return a.displayName.localeCompare(b.displayName);
+        return (b.lastSeen || 0) - (a.lastSeen || 0);
       });
   }, [users, me.username, search]);
 
-  const onlinePeople = filteredPeople.filter((u) => u.isOnline);
-  const offlinePeople = filteredPeople.filter((u) => !u.isOnline);
+  const onlinePeople = useMemo(
+    () => filteredPeople.filter((u) => u.isOnline),
+    [filteredPeople]
+  );
+  const offlinePeople = useMemo(
+    () => filteredPeople.filter((u) => !u.isOnline),
+    [filteredPeople]
+  );
+
+  const quickHandle = useMemo(() => {
+    const clean = normalizeUsername(search);
+    if (!clean || clean === me.username) return null;
+    if (!isValidUsername(clean).valid) return null;
+    if (users.some((u) => u.username === clean)) return null;
+    return clean;
+  }, [search, me.username, users]);
+
+  const handleOpenOnlineTab = () => {
+    nativeHaptic('light');
+    setSidebarTab('online');
+    onRefreshUsers();
+  };
+
+  const handleManualRefreshUsers = () => {
+    nativeHaptic('light');
+    setRefreshingUsers(true);
+    onRefreshUsers();
+    setTimeout(() => setRefreshingUsers(false), 700);
+  };
 
   const totalUnread = useMemo(
     () => Object.values(unreadByRoom).reduce((sum, n) => sum + n, 0),
@@ -679,8 +721,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder={
-                sidebarTab === 'people'
-                  ? 'Search users by name or @username...'
+                sidebarTab === 'online'
+                  ? 'Search online users or type @username...'
                   : 'Search chats or groups...'
               }
               className="w-full h-10 pl-9.5 pr-3 rounded-xl bg-slate-100 dark:bg-slate-900 border border-transparent focus:border-teal-600/50 focus:bg-white dark:focus:bg-slate-950 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none transition-colors"
@@ -694,14 +736,14 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             {(
               [
                 { id: 'chats', label: totalUnread > 0 ? `Chats (${totalUnread})` : 'Chats' },
-                { id: 'people', label: `People (${onlinePeople.length})` },
+                { id: 'online', label: `Online (${formatCompactCount(allOtherOnlineCount)})` },
                 { id: 'groups', label: 'Groups' },
               ] as const
             ).map((t) => (
               <button
                 key={t.id}
                 type="button"
-                onClick={() => setSidebarTab(t.id)}
+                onClick={() => (t.id === 'online' ? handleOpenOnlineTab() : setSidebarTab(t.id))}
                 className={`py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
                   sidebarTab === t.id
                     ? 'bg-white dark:bg-[#1C2530] text-slate-900 dark:text-white shadow-xs'
@@ -725,7 +767,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                     No matching chats
                   </p>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                    Open People to message anyone or create a new group.
+                    Open Online to message live users or create a new group.
                   </p>
                 </div>
               ) : (
@@ -795,75 +837,190 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             </div>
           )}
 
-          {sidebarTab === 'people' && (
+          {sidebarTab === 'online' && (
             <div className="py-1">
-              <div className="px-4 py-2 text-[11px] font-medium text-slate-500 dark:text-slate-400 flex items-center justify-between">
-                <span>Online now</span>
-                <span className="font-mono tabular-nums">{onlinePeople.length}</span>
-              </div>
-              {onlinePeople.length === 0 ? (
-                <p className="px-4 py-3 text-xs text-slate-500 dark:text-slate-400">
-                  No other users online right now. Share PingMesh with a friend to chat live.
-                </p>
-              ) : (
-                onlinePeople.map((u) => (
+              {/* Scalable Online Header + Filter + Live Refresh */}
+              <div className="px-4 py-2 border-b border-slate-100 dark:border-slate-800/70 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-semibold text-slate-900 dark:text-white flex items-center gap-1.5">
+                      <span className="h-2 w-2 rounded-full bg-emerald-500 shrink-0" />
+                      {formatCompactCount(allOtherOnlineCount)} online now
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {formatCompactCount(Math.max(0, users.length - 1))} discovered · Tap anyone to chat live
+                    </p>
+                  </div>
                   <button
-                    key={u.username}
                     type="button"
-                    onClick={() => {
-                      nativeHaptic('light');
-                      onOpenDm(u.username);
-                    }}
-                    className="w-full flex items-center gap-3 px-4 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800/40 active:bg-slate-100 dark:active:bg-slate-800/70 transition-colors min-h-[62px]"
+                    onClick={handleManualRefreshUsers}
+                    className="h-9 px-3 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 shrink-0"
+                    aria-label="Refresh online users"
                   >
-                    <Avatar name={u.displayName} color={u.avatarColor} isOnline showPresence />
-                    <div className="flex-1 min-w-0">
-                      <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                        {u.displayName}
-                      </p>
-                      <p className="text-xs text-emerald-700 dark:text-emerald-400 truncate">
-                        @{u.username} · Online
-                      </p>
-                    </div>
+                    <RefreshCw className={`h-3.5 w-3.5 ${refreshingUsers ? 'animate-spin' : ''}`} />
+                    Refresh
                   </button>
-                ))
+                </div>
+
+                <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 dark:bg-slate-900 rounded-lg">
+                  <button
+                    type="button"
+                    onClick={() => setPeopleFilter('online')}
+                    className={`py-1.5 text-xs font-medium rounded-md transition-colors ${
+                      peopleFilter === 'online'
+                        ? 'bg-white dark:bg-[#1C2530] text-emerald-700 dark:text-emerald-400 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
+                    Online ({formatCompactCount(onlinePeople.length)})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPeopleFilter('all')}
+                    className={`py-1.5 text-xs font-medium rounded-md transition-colors ${
+                      peopleFilter === 'all'
+                        ? 'bg-white dark:bg-[#1C2530] text-slate-900 dark:text-white shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
+                    All ({formatCompactCount(filteredPeople.length)})
+                  </button>
+                </div>
+              </div>
+
+              {/* Instant Direct Chat by typed @username */}
+              {quickHandle && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    nativeHaptic('light');
+                    onOpenDm(quickHandle);
+                  }}
+                  className="w-full flex items-center gap-3 px-4 py-3 text-left bg-teal-50/70 dark:bg-teal-950/30 border-b border-teal-100 dark:border-teal-900/50 min-h-[60px]"
+                >
+                  <Avatar name={quickHandle} color="#0F766E" size="sm" />
+                  <div className="flex-1 min-w-0">
+                    <p className="text-sm font-semibold text-teal-800 dark:text-teal-300 truncate">
+                      Chat with @{quickHandle}
+                    </p>
+                    <p className="text-xs text-teal-700/80 dark:text-teal-400/80 truncate">
+                      Start direct live chat immediately
+                    </p>
+                  </div>
+                  <span className="px-3 h-8 rounded-lg bg-teal-700 text-white text-xs font-medium flex items-center shrink-0">
+                    Chat
+                  </span>
+                </button>
               )}
 
-              <div className="px-4 py-2 mt-2 border-t border-slate-100 dark:border-slate-800/70 text-[11px] font-medium text-slate-500 dark:text-slate-400 flex items-center justify-between">
-                <span>Offline</span>
-                <span className="font-mono tabular-nums">{offlinePeople.length}</span>
-              </div>
-              {offlinePeople.length === 0 ? (
-                <p className="px-4 py-2 text-xs text-slate-400 dark:text-slate-500">
-                  No offline users yet.
-                </p>
+              {/* Online Now list (windowed for lakhs of users) */}
+              {onlinePeople.length === 0 ? (
+                <div className="px-4 py-6 text-center space-y-2">
+                  <p className="text-xs font-medium text-slate-600 dark:text-slate-300">
+                    {search.trim()
+                      ? 'No matching online user found.'
+                      : 'Waiting for other live users to appear...'}
+                  </p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed max-w-[260px] mx-auto">
+                    Keep both accounts open with internet on, then tap Refresh — or type their @username above to start chatting immediately.
+                  </p>
+                </div>
               ) : (
-                offlinePeople.map((u) => (
-                  <button
-                    key={u.username}
-                    type="button"
-                    onClick={() => {
-                      nativeHaptic('light');
-                      onOpenDm(u.username);
-                    }}
-                    className="w-full flex items-center gap-3 px-4 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800/40 active:bg-slate-100 dark:active:bg-slate-800/70 transition-colors min-h-[62px]"
-                  >
-                    <Avatar
-                      name={u.displayName}
-                      color={u.avatarColor}
-                      isOnline={false}
-                      showPresence
-                    />
-                    <div className="flex-1 min-w-0">
-                      <p className="text-sm font-medium text-slate-900 dark:text-white truncate">
-                        {u.displayName}
-                      </p>
-                      <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                        @{u.username} · {formatLastSeen(u.lastSeen, false)}
-                      </p>
+                <>
+                  {onlinePeople.slice(0, onlineLimit).map((u) => (
+                    <button
+                      key={u.username}
+                      type="button"
+                      onClick={() => {
+                        nativeHaptic('light');
+                        onOpenDm(u.username);
+                      }}
+                      className="w-full flex items-center gap-3 px-4 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800/40 active:bg-slate-100 dark:active:bg-slate-800/70 transition-colors min-h-[64px]"
+                    >
+                      <Avatar name={u.displayName} color={u.avatarColor} isOnline showPresence />
+                      <div className="flex-1 min-w-0">
+                        <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                          {u.displayName}
+                        </p>
+                        <p className="text-xs text-emerald-700 dark:text-emerald-400 truncate">
+                          @{u.username} · Online
+                        </p>
+                      </div>
+                      <span className="px-3 h-8 rounded-lg bg-teal-50 dark:bg-teal-950/60 text-teal-700 dark:text-teal-300 text-xs font-medium flex items-center shrink-0">
+                        Chat
+                      </span>
+                    </button>
+                  ))}
+                  {onlinePeople.length > onlineLimit && (
+                    <div className="px-4 py-2.5">
+                      <button
+                        type="button"
+                        onClick={() => setOnlineLimit((n) => n + 100)}
+                        className="w-full h-10 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200"
+                      >
+                        Load more online ({formatCompactCount(onlinePeople.length - onlineLimit)} remaining)
+                      </button>
                     </div>
-                  </button>
-                ))
+                  )}
+                </>
+              )}
+
+              {/* Offline list shown in "All" filter */}
+              {peopleFilter === 'all' && (
+                <>
+                  <div className="px-4 py-2 mt-2 border-t border-slate-100 dark:border-slate-800/70 text-[11px] font-medium text-slate-500 dark:text-slate-400 flex items-center justify-between">
+                    <span>Recently active / Offline</span>
+                    <span className="font-mono tabular-nums">{formatCompactCount(offlinePeople.length)}</span>
+                  </div>
+                  {offlinePeople.length === 0 ? (
+                    <p className="px-4 py-3 text-xs text-slate-400 dark:text-slate-500">
+                      No offline users yet.
+                    </p>
+                  ) : (
+                    <>
+                      {offlinePeople.slice(0, offlineLimit).map((u) => (
+                        <button
+                          key={u.username}
+                          type="button"
+                          onClick={() => {
+                            nativeHaptic('light');
+                            onOpenDm(u.username);
+                          }}
+                          className="w-full flex items-center gap-3 px-4 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800/40 active:bg-slate-100 dark:active:bg-slate-800/70 transition-colors min-h-[64px]"
+                        >
+                          <Avatar
+                            name={u.displayName}
+                            color={u.avatarColor}
+                            isOnline={false}
+                            showPresence
+                          />
+                          <div className="flex-1 min-w-0">
+                            <p className="text-sm font-medium text-slate-900 dark:text-white truncate">
+                              {u.displayName}
+                            </p>
+                            <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                              @{u.username} · {formatLastSeen(u.lastSeen, false)}
+                            </p>
+                          </div>
+                          <span className="px-3 h-8 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-medium flex items-center shrink-0">
+                            Chat
+                          </span>
+                        </button>
+                      ))}
+                      {offlinePeople.length > offlineLimit && (
+                        <div className="px-4 py-2.5">
+                          <button
+                            type="button"
+                            onClick={() => setOfflineLimit((n) => n + 100)}
+                            className="w-full h-10 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200"
+                          >
+                            Load more users ({formatCompactCount(offlinePeople.length - offlineLimit)} remaining)
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </>
               )}
             </div>
           )}
@@ -981,18 +1138,20 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => {
-              nativeHaptic('light');
-              setSidebarTab('people');
-            }}
-            className={`flex flex-col items-center justify-center h-14 text-[11px] font-medium ${
-              sidebarTab === 'people'
+            onClick={handleOpenOnlineTab}
+            className={`relative flex flex-col items-center justify-center h-14 text-[11px] font-medium ${
+              sidebarTab === 'online'
                 ? 'text-teal-700 dark:text-teal-400'
                 : 'text-slate-500 dark:text-slate-400'
             }`}
           >
             <Users className="h-5 w-5" />
-            <span className="mt-0.5">People</span>
+            <span className="mt-0.5">Online</span>
+            {allOtherOnlineCount > 0 && (
+              <span className="absolute top-1.5 right-[18%] min-w-[16px] h-4 px-1 rounded-full bg-emerald-600 text-white text-[10px] font-mono flex items-center justify-center">
+                {formatCompactCount(allOtherOnlineCount)}
+              </span>
+            )}
           </button>
           <button
             type="button"
@@ -1041,7 +1200,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               Select a conversation
             </h2>
             <p className="text-sm text-slate-500 dark:text-slate-400 max-w-sm mt-2 leading-relaxed">
-              Join Global Lounge, message anyone directly from People, or create a new group room.
+              Join Global Lounge, message anyone directly from Online, or create a new group room.
             </p>
             <div className="flex items-center gap-3 mt-6">
               <button
