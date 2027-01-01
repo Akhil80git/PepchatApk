@@ -333,7 +333,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         } flex-col w-full md:w-[330px] lg:w-[360px] shrink-0 bg-white dark:bg-[#121922] border-r border-slate-200 dark:border-slate-800 h-full`}
       >
         {/* Sidebar Header */}
-        <div className="flex items-center justify-between gap-2 px-4 h-15 border-b border-slate-200/80 dark:border-slate-800/80 shrink-0">
+        <div className="pt-safe shrink-0 bg-white dark:bg-[#121922] border-b border-slate-200/80 dark:border-slate-800/80">
+          <div className="flex items-center justify-between gap-2 px-4 h-14">
           <div className="flex items-center gap-2.5 min-w-0">
             <img
               src="/icon.svg"
@@ -384,6 +385,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             >
               {isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </button>
+          </div>
           </div>
         </div>
 
@@ -739,7 +741,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         ) : (
           <>
             {/* Chat Header */}
-            <header className="flex items-center justify-between gap-3 px-3 sm:px-5 h-15 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-[#121922]/95 backdrop-blur-md shrink-0">
+            <header className="pt-safe border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-[#121922]/95 backdrop-blur-md shrink-0">
+              <div className="flex items-center justify-between gap-3 px-3 sm:px-5 h-14">
               <div className="flex items-center gap-2.5 min-w-0">
                 <button
                   type="button"
@@ -786,6 +789,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               >
                 <Info className="h-5 w-5" />
               </button>
+              </div>
             </header>
 
             {/* Messages Feed */}

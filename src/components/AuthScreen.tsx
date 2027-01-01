@@ -18,7 +18,12 @@ import {
   isValidUsername,
   normalizeUsername,
 } from '../types';
-import { checkUsernameOnGun } from '../lib/p2p';
+import {
+  checkUsernameOnGun,
+  p2pCheckUsernameLocal,
+  p2pLoginAccount,
+  p2pRegisterAccount,
+} from '../lib/p2p';
 import { usePWAInstall } from '../lib/usePWAInstall';
 
 interface AuthScreenProps {
@@ -51,7 +56,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [error, setError] = useState('');
   const { isInstallable, isInstalled, install } = usePWAInstall();
 
-  // Live duplicate username check (authoritative server + Gun.js decentralized graph)
+  // Live duplicate username check (authoritative server + local registry + Gun.js P2P graph)
   useEffect(() => {
     if (mode !== 'register') {
       setNameStatus({ state: 'idle', message: '' });
@@ -73,6 +78,15 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       return;
     }
 
+    if (p2pCheckUsernameLocal(clean)) {
+      setNameStatus({
+        state: 'taken',
+        message: 'Username already registered — choose another',
+      });
+      setCheckingName(false);
+      return;
+    }
+
     let cancelled = false;
     setCheckingName(true);
 
@@ -81,29 +95,32 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         const res = await fetch(
           `${apiBase}/api/check-username?username=${encodeURIComponent(clean)}`
         );
-        const data = (await res.json()) as {
-          available: boolean;
-          reason?: string;
-        };
-        if (cancelled) return;
-        if (!data.available) {
-          setNameStatus({
-            state: 'taken',
-            message: data.reason || 'Username already registered — choose another',
-          });
-          setCheckingName(false);
-          return;
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) {
+          const data = (await res.json()) as {
+            available: boolean;
+            reason?: string;
+          };
+          if (cancelled) return;
+          if (!data.available) {
+            setNameStatus({
+              state: 'taken',
+              message: data.reason || 'Username already registered — choose another',
+            });
+            setCheckingName(false);
+            return;
+          }
         }
       } catch {
-        // Relay temporarily unreachable — fall back to decentralized Gun.js check
+        // Standalone APK / offline — continue with Gun.js decentralized check
       }
 
-      const takenOnGun = await checkUsernameOnGun(clean, 800);
+      const takenOnGun = await checkUsernameOnGun(clean, 700);
       if (cancelled) return;
       if (takenOnGun) {
         setNameStatus({
           state: 'taken',
-          message: 'Already claimed on P2P network — choose another',
+          message: 'Already registered on P2P network — choose another',
         });
       } else {
         setNameStatus({
@@ -112,7 +129,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         });
       }
       setCheckingName(false);
-    }, 320);
+    }, 300);
 
     return () => {
       cancelled = true;
@@ -143,6 +160,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     }
 
     setSubmitting(true);
+
+    // 1. Try authoritative HTTP relay server first (when hosted with server.ts or RELAY_URL set)
     try {
       const endpoint = mode === 'register' ? '/api/register' : '/api/login';
       const payload =
@@ -155,73 +174,104 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             }
           : { username: clean, password };
 
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 3500);
       const res = await fetch(`${apiBase}${endpoint}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal: controller.signal,
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data.error || 'Could not authenticate. Please try again.');
-        setSubmitting(false);
+      clearTimeout(timeout);
+
+      const contentType = res.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        const data = await res.json();
+        if (!res.ok) {
+          setError(data.error || 'Could not authenticate. Please try again.');
+          setSubmitting(false);
+          return;
+        }
+        onAuthenticated({ token: data.token, user: data.user });
         return;
       }
-
-      onAuthenticated({ token: data.token, user: data.user });
     } catch {
-      setError('Unable to reach relay server. Check your connection and retry.');
-      setSubmitting(false);
+      // No HTTP server reachable (e.g. standalone Android APK / GitHub Pages) -> fall back seamlessly to P2P mode
     }
+
+    // 2. Seamless Serverless P2P Mode (Gun.js + local salted SHA-256 account store)
+    const fallbackResult =
+      mode === 'register'
+        ? await p2pRegisterAccount({
+            username: clean,
+            displayName: displayName.trim() || clean,
+            password,
+            avatarColor,
+          })
+        : await p2pLoginAccount({
+            username: clean,
+            password,
+          });
+
+    if (!fallbackResult.ok) {
+      setError(fallbackResult.error);
+      setSubmitting(false);
+      return;
+    }
+
+    onAuthenticated(fallbackResult.session);
   };
 
   return (
-    <div className="min-h-dvh w-full bg-slate-50 dark:bg-[#0B1117] text-slate-900 dark:text-slate-100 flex flex-col">
-      {/* Minimal single-row top bar */}
-      <header className="flex items-center justify-between gap-4 px-5 sm:px-8 h-16 border-b border-slate-200/80 dark:border-slate-800/80 bg-white/80 dark:bg-[#0B1117]/80 backdrop-blur-md">
-        <div className="flex items-center gap-2.5 whitespace-nowrap shrink-0">
-          <img
-            src="/icon.svg"
-            alt="PingMesh"
-            className="h-8 w-8 rounded-lg"
-            referrerPolicy="no-referrer"
-          />
-          <span className="font-display text-xl font-semibold tracking-tight">
-            PingMesh
-          </span>
-        </div>
+    <div className="min-h-dvh w-full bg-white lg:bg-slate-50 dark:bg-[#0B1117] text-slate-900 dark:text-slate-100 flex flex-col">
+      {/* Compact native-feeling top bar with safe-area padding */}
+      <header className="pt-safe shrink-0 bg-white dark:bg-[#0B1117] lg:bg-white/80 lg:dark:bg-[#0B1117]/80 lg:border-b lg:border-slate-200/80 lg:dark:border-slate-800/80">
+        <div className="flex items-center justify-between gap-4 px-5 sm:px-8 h-14">
+          <div className="flex items-center gap-2.5 whitespace-nowrap shrink-0">
+            <img
+              src="/icon.svg"
+              alt="PingMesh"
+              className="h-8 w-8 rounded-lg"
+              referrerPolicy="no-referrer"
+            />
+            <span className="font-display text-xl font-bold tracking-tight">
+              PingMesh
+            </span>
+          </div>
 
-        <div className="flex items-center gap-2">
-          {!isInstalled && isInstallable && (
+          <div className="flex items-center gap-1.5">
+            {!isInstalled && isInstallable && (
+              <button
+                type="button"
+                onClick={install}
+                className="hidden sm:inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-teal-800 dark:text-teal-300 bg-teal-50 dark:bg-teal-950/60 hover:bg-teal-100 dark:hover:bg-teal-900/60 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Install App
+              </button>
+            )}
             <button
               type="button"
-              onClick={install}
-              className="hidden sm:inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-teal-800 dark:text-teal-300 bg-teal-50 dark:bg-teal-950/60 hover:bg-teal-100 dark:hover:bg-teal-900/60 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              onClick={onToggleTheme}
+              className="h-10 w-10 flex items-center justify-center rounded-full text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/70 transition-colors"
+              aria-label={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
             >
-              <Download className="h-3.5 w-3.5" />
-              Install App
+              {isDark ? <Sun className="h-5 w-5" /> : <Moon className="h-5 w-5" />}
             </button>
-          )}
-          <button
-            type="button"
-            onClick={onToggleTheme}
-            className="h-10 w-10 flex items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/70 transition-colors"
-            aria-label={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
-          >
-            {isDark ? <Sun className="h-5 w-5" /> : <Moon className="h-5 w-5" />}
-          </button>
+          </div>
         </div>
       </header>
 
-      {/* Main split desktop layout / single clean column on mobile */}
-      <main className="flex-1 flex items-center justify-center p-5 sm:p-8 lg:p-12">
-        <div className="w-full max-w-5xl grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-16 items-center">
-          {/* Left editorial value column */}
-          <div className="lg:col-span-6 space-y-8">
+      {/* Main layout: native single-screen app form on mobile, clean split layout on desktop */}
+      <main className="flex-1 flex flex-col lg:items-center lg:justify-center px-5 pt-4 pb-8 sm:p-8 lg:p-12 pb-safe">
+        <div className="w-full max-w-5xl grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-16 items-center my-auto lg:my-0">
+          {/* Desktop-only editorial column (hidden on mobile APK so app opens straight into Sign Up!) */}
+          <div className="hidden lg:block lg:col-span-6 space-y-8">
             <div className="space-y-4">
               <p className="text-xs font-medium text-teal-700 dark:text-teal-400 tracking-wide">
                 WebRTC · Gun.js P2P · Free Forever
               </p>
-              <h1 className="font-display text-4xl sm:text-5xl font-bold tracking-tight leading-[1.08] text-slate-900 dark:text-white [text-wrap:balance]">
+              <h1 className="font-display text-5xl font-bold tracking-tight leading-[1.08] text-slate-900 dark:text-white [text-wrap:balance]">
                 Instant messaging built to run at zero cost.
               </h1>
               <p className="text-base text-slate-600 dark:text-slate-400 leading-relaxed max-w-lg">
@@ -229,7 +279,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               </p>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-6 pt-4 border-t border-slate-200 dark:border-slate-800">
+            <div className="grid grid-cols-3 gap-6 pt-4 border-t border-slate-200 dark:border-slate-800">
               <div className="space-y-1.5">
                 <MessageSquare className="h-5 w-5 text-teal-700 dark:text-teal-400" strokeWidth={1.8} />
                 <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
@@ -260,12 +310,24 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             </div>
           </div>
 
-          {/* Right auth card */}
+          {/* Auth surface: full-bleed native form on mobile, elevated card on desktop */}
           <div className="lg:col-span-6 w-full max-w-md lg:ml-auto mx-auto">
-            <div className="bg-white dark:bg-[#121922] border border-slate-200 dark:border-slate-800 rounded-2xl p-6 sm:p-8 shadow-sm">
+            {/* Compact mobile hero greeting */}
+            <div className="lg:hidden mb-6 space-y-1">
+              <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+                {mode === 'register' ? 'Create your account' : 'Welcome back'}
+              </h1>
+              <p className="text-sm text-slate-500 dark:text-slate-400">
+                {mode === 'register'
+                  ? 'Pick a unique username to start chatting.'
+                  : 'Sign in to continue your conversations.'}
+              </p>
+            </div>
+
+            <div className="bg-transparent lg:bg-white lg:dark:bg-[#121922] lg:border lg:border-slate-200 lg:dark:border-slate-800 lg:rounded-2xl lg:p-8 lg:shadow-sm">
               {/* Segmented mode switch */}
               <div
-                className="grid grid-cols-2 gap-1 p-1 bg-slate-100 dark:bg-slate-900 rounded-xl mb-6"
+                className="grid grid-cols-2 gap-1 p-1 bg-slate-100 dark:bg-slate-900 rounded-2xl mb-6"
                 role="tablist"
               >
                 <button
@@ -276,7 +338,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     setMode('register');
                     setError('');
                   }}
-                  className={`py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                  className={`h-10 text-sm font-semibold rounded-xl transition-colors whitespace-nowrap ${
                     mode === 'register'
                       ? 'bg-white dark:bg-[#1C2530] text-slate-900 dark:text-white shadow-xs'
                       : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -292,7 +354,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     setMode('login');
                     setError('');
                   }}
-                  className={`py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                  className={`h-10 text-sm font-semibold rounded-xl transition-colors whitespace-nowrap ${
                     mode === 'login'
                       ? 'bg-white dark:bg-[#1C2530] text-slate-900 dark:text-white shadow-xs'
                       : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -306,39 +368,41 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 <div>
                   <label
                     htmlFor="auth-username"
-                    className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
+                    className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5"
                   >
-                    Unique username
+                    Username
                   </label>
                   <div className="relative">
-                    <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 font-mono text-sm select-none">
+                    <span className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400 font-mono text-sm select-none">
                       @
                     </span>
                     <input
                       id="auth-username"
                       type="text"
                       autoComplete="username"
+                      autoCapitalize="none"
+                      autoCorrect="off"
                       value={username}
                       onChange={(e) => setUsername(e.target.value)}
                       placeholder="rahul_sharma"
-                      className="w-full h-11 pl-8 pr-10 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-teal-600/40 focus:border-teal-600 transition-colors"
+                      className="w-full h-12 pl-9 pr-11 rounded-2xl bg-slate-100/90 dark:bg-slate-900 border border-slate-200/80 dark:border-slate-700 text-[15px] text-slate-900 dark:text-white placeholder:text-slate-400 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-teal-600/35 focus:border-teal-600 transition-colors"
                       required
                     />
                     {mode === 'register' && username.trim().length > 0 && (
-                      <span className="absolute right-3 top-1/2 -translate-y-1/2">
+                      <span className="absolute right-3.5 top-1/2 -translate-y-1/2">
                         {checkingName ? (
-                          <Loader2 className="h-4 w-4 text-slate-400 animate-spin" />
+                          <Loader2 className="h-4.5 w-4.5 text-slate-400 animate-spin" />
                         ) : nameStatus.state === 'available' ? (
-                          <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                          <CheckCircle2 className="h-4.5 w-4.5 text-emerald-600 dark:text-emerald-400" />
                         ) : nameStatus.state === 'taken' || nameStatus.state === 'invalid' ? (
-                          <XCircle className="h-4 w-4 text-rose-600 dark:text-rose-400" />
+                          <XCircle className="h-4.5 w-4.5 text-rose-600 dark:text-rose-400" />
                         ) : null}
                       </span>
                     )}
                   </div>
                   {mode === 'register' && nameStatus.state !== 'idle' && (
                     <p
-                      className={`mt-1.5 text-xs ${
+                      className={`mt-1.5 text-xs font-medium ${
                         nameStatus.state === 'available'
                           ? 'text-emerald-700 dark:text-emerald-400'
                           : 'text-rose-600 dark:text-rose-400'
@@ -353,7 +417,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   <div>
                     <label
                       htmlFor="auth-displayname"
-                      className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
+                      className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5"
                     >
                       Display name
                     </label>
@@ -364,7 +428,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                       onChange={(e) => setDisplayName(e.target.value)}
                       placeholder="Rahul Sharma"
                       maxLength={36}
-                      className="w-full h-11 px-3.5 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-teal-600/40 focus:border-teal-600 transition-colors"
+                      className="w-full h-12 px-4 rounded-2xl bg-slate-100/90 dark:bg-slate-900 border border-slate-200/80 dark:border-slate-700 text-[15px] text-slate-900 dark:text-white placeholder:text-slate-400 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-teal-600/35 focus:border-teal-600 transition-colors"
                     />
                   </div>
                 )}
@@ -372,7 +436,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 <div>
                   <label
                     htmlFor="auth-password"
-                    className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
+                    className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5"
                   >
                     Password
                   </label>
@@ -384,35 +448,35 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
                       placeholder="Minimum 4 characters"
-                      className="w-full h-11 pl-3.5 pr-11 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-teal-600/40 focus:border-teal-600 transition-colors"
+                      className="w-full h-12 pl-4 pr-12 rounded-2xl bg-slate-100/90 dark:bg-slate-900 border border-slate-200/80 dark:border-slate-700 text-[15px] text-slate-900 dark:text-white placeholder:text-slate-400 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-teal-600/35 focus:border-teal-600 transition-colors"
                       required
                     />
                     <button
                       type="button"
                       onClick={() => setShowPassword((p) => !p)}
-                      className="absolute right-1.5 top-1/2 -translate-y-1/2 h-8 w-8 flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 h-9 w-9 flex items-center justify-center rounded-xl text-slate-500 hover:text-slate-700 dark:hover:text-slate-200"
                       aria-label={showPassword ? 'Hide password' : 'Show password'}
                     >
-                      {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                      {showPassword ? <EyeOff className="h-4.5 w-4.5" /> : <Eye className="h-4.5 w-4.5" />}
                     </button>
                   </div>
                 </div>
 
                 {mode === 'register' && (
-                  <div>
-                    <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-2">
-                      Avatar color
+                  <div className="pt-0.5">
+                    <span className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-2">
+                      Profile color
                     </span>
-                    <div className="flex flex-wrap gap-2">
+                    <div className="flex items-center justify-between gap-2">
                       {AVATAR_PALETTE.slice(0, 8).map((color) => (
                         <button
                           key={color}
                           type="button"
                           onClick={() => setAvatarColor(color)}
-                          className={`h-7 w-7 rounded-full transition-transform ${
+                          className={`h-8 w-8 rounded-full transition-transform shrink-0 ${
                             avatarColor === color
-                              ? 'scale-110 ring-2 ring-offset-2 ring-teal-600 dark:ring-offset-[#121922]'
-                              : 'hover:scale-105'
+                              ? 'scale-110 ring-2 ring-offset-2 ring-teal-600 dark:ring-offset-[#0B1117] lg:dark:ring-offset-[#121922]'
+                              : 'active:scale-95'
                           }`}
                           style={{ backgroundColor: color }}
                           aria-label={`Select avatar color ${color}`}
@@ -423,19 +487,21 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 )}
 
                 {error && (
-                  <div className="rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300">
+                  <div className="rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 px-4 py-3 text-xs font-medium text-rose-700 dark:text-rose-300">
                     {error}
                   </div>
                 )}
 
-                <button
-                  type="submit"
-                  disabled={submitting || (mode === 'register' && nameStatus.state === 'taken')}
-                  className="w-full h-11 rounded-xl bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 dark:disabled:bg-slate-700 text-white text-sm font-semibold transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed"
-                >
-                  {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
-                  {mode === 'register' ? 'Create Account & Start Chatting' : 'Sign In to PingMesh'}
-                </button>
+                <div className="pt-2">
+                  <button
+                    type="submit"
+                    disabled={submitting || (mode === 'register' && nameStatus.state === 'taken')}
+                    className="w-full h-13 rounded-2xl bg-teal-700 hover:bg-teal-800 active:scale-[0.98] disabled:bg-slate-300 dark:disabled:bg-slate-700 text-white text-[15px] font-semibold transition-all flex items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed shadow-sm"
+                  >
+                    {submitting && <Loader2 className="h-4.5 w-4.5 animate-spin" />}
+                    {mode === 'register' ? 'Continue' : 'Sign In'}
+                  </button>
+                </div>
               </form>
             </div>
           </div>

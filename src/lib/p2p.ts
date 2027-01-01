@@ -1,14 +1,20 @@
 import Gun from 'gun/gun';
 import 'gun/sea';
 import 'gun/lib/webrtc';
-import type { ChatMessage } from '../types';
+import type { AuthSession, ChatMessage, ChatRoom, PublicUser } from '../types';
 
 const RELAYS_KEY = 'pingmesh_custom_relays_v1';
+const LOCAL_USERS_KEY = 'pingmesh_p2p_users_v1';
+const LOCAL_ROOMS_KEY = 'pingmesh_p2p_rooms_v1';
+const LOCAL_MSGS_KEY = 'pingmesh_p2p_msgs_v1';
 
 export const DEFAULT_GUN_RELAYS = [
   'https://gun-manhattan.herokuapp.com/gun',
   'https://peer.wallie.io/gun',
+  'https://relay.peer.ooo/gun',
 ];
+
+export const GLOBAL_ROOM_ID = 'global-lounge';
 
 export function loadRelayPeers(): string[] {
   try {
@@ -61,6 +67,464 @@ export function initGunMesh(customPeers?: string[]): GunChain | null {
 export function getGun(): GunChain | null {
   if (!gunInstance) return initGunMesh();
   return gunInstance;
+}
+
+// --- Client-side salted SHA-256 hashing for serverless APK accounts ---
+async function sha256Hex(text: string): Promise<string> {
+  if (typeof crypto !== 'undefined' && crypto.subtle) {
+    const buf = new TextEncoder().encode(text);
+    const digest = await crypto.subtle.digest('SHA-256', buf);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+  // Minimal deterministic fallback for non-secure contexts
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+interface LocalAccountRecord {
+  username: string;
+  displayName: string;
+  avatarColor: string;
+  bio: string;
+  salt: string;
+  passwordHash: string;
+  createdAt: number;
+  lastSeen: number;
+}
+
+function readLocalUsers(): Record<string, LocalAccountRecord> {
+  try {
+    const raw = localStorage.getItem(LOCAL_USERS_KEY);
+    return raw ? (JSON.parse(raw) as Record<string, LocalAccountRecord>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeLocalUsers(map: Record<string, LocalAccountRecord>) {
+  try {
+    localStorage.setItem(LOCAL_USERS_KEY, JSON.stringify(map));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function isLocalP2PToken(token: string): boolean {
+  return token.startsWith('p2p:');
+}
+
+export function p2pCheckUsernameLocal(username: string): boolean {
+  const users = readLocalUsers();
+  return Boolean(users[username]);
+}
+
+// Best-effort decentralized username check via Gun.js with fast timeout
+export function checkUsernameOnGun(username: string, timeoutMs = 1000): Promise<boolean> {
+  if (p2pCheckUsernameLocal(username)) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(false);
+      }
+    }, timeoutMs);
+    try {
+      const gun = getGun();
+      if (!gun) {
+        clearTimeout(timer);
+        resolve(false);
+        return;
+      }
+      gun
+        .get(gunNamespace)
+        .get('users')
+        .get(username)
+        .once((data: unknown) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve(Boolean(data && typeof data === 'object' && (data as Record<string, unknown>).username));
+          }
+        });
+    } catch {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve(false);
+      }
+    }
+  });
+}
+
+export async function p2pRegisterAccount(params: {
+  username: string;
+  displayName: string;
+  password: string;
+  avatarColor: string;
+}): Promise<{ ok: true; session: AuthSession } | { ok: false; error: string }> {
+  const { username, displayName, password, avatarColor } = params;
+  const users = readLocalUsers();
+  if (users[username]) {
+    return { ok: false, error: 'This username is already registered. Choose another.' };
+  }
+  const takenRemote = await checkUsernameOnGun(username, 700);
+  if (takenRemote) {
+    return { ok: false, error: 'This username is already taken on the P2P network.' };
+  }
+
+  const salt = `${username}:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
+  const passwordHash = await sha256Hex(`${salt}:${password}`);
+  const now = Date.now();
+  const record: LocalAccountRecord = {
+    username,
+    displayName: displayName || username,
+    avatarColor,
+    bio: '',
+    salt,
+    passwordHash,
+    createdAt: now,
+    lastSeen: now,
+  };
+  users[username] = record;
+  writeLocalUsers(users);
+
+  const publicUser: PublicUser = {
+    username: record.username,
+    displayName: record.displayName,
+    avatarColor: record.avatarColor,
+    bio: '',
+    createdAt: now,
+    lastSeen: now,
+    isOnline: true,
+  };
+
+  p2pPublishUser(publicUser, salt, passwordHash);
+
+  return {
+    ok: true,
+    session: {
+      token: `p2p:${username}:${now}`,
+      user: publicUser,
+    },
+  };
+}
+
+export async function p2pLoginAccount(params: {
+  username: string;
+  password: string;
+}): Promise<{ ok: true; session: AuthSession } | { ok: false; error: string }> {
+  const { username, password } = params;
+  const users = readLocalUsers();
+  let record = users[username];
+
+  if (!record) {
+    // Try fetching from Gun.js decentralized directory (for cross-device APK login)
+    const remote = await new Promise<LocalAccountRecord | null>((resolve) => {
+      let done = false;
+      const timer = setTimeout(() => {
+        if (!done) {
+          done = true;
+          resolve(null);
+        }
+      }, 1500);
+      try {
+        const gun = getGun();
+        if (!gun) {
+          clearTimeout(timer);
+          resolve(null);
+          return;
+        }
+        gun
+          .get(gunNamespace)
+          .get('users')
+          .get(username)
+          .once((data: unknown) => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            const d = data as Record<string, unknown> | undefined;
+            if (d && typeof d.username === 'string' && typeof d.salt === 'string' && typeof d.passwordHash === 'string') {
+              resolve({
+                username: d.username,
+                displayName: typeof d.displayName === 'string' ? d.displayName : d.username,
+                avatarColor: typeof d.avatarColor === 'string' ? d.avatarColor : '#0F766E',
+                bio: typeof d.bio === 'string' ? d.bio : '',
+                salt: d.salt,
+                passwordHash: d.passwordHash,
+                createdAt: typeof d.createdAt === 'number' ? d.createdAt : Date.now(),
+                lastSeen: Date.now(),
+              });
+            } else {
+              resolve(null);
+            }
+          });
+      } catch {
+        if (!done) {
+          done = true;
+          clearTimeout(timer);
+          resolve(null);
+        }
+      }
+    });
+    if (remote) {
+      record = remote;
+      users[username] = remote;
+      writeLocalUsers(users);
+    }
+  }
+
+  if (!record) {
+    return { ok: false, error: 'Account not found. Switch to Create Account first.' };
+  }
+
+  const checkHash = await sha256Hex(`${record.salt}:${password}`);
+  if (checkHash !== record.passwordHash) {
+    return { ok: false, error: 'Incorrect password. Please try again.' };
+  }
+
+  const now = Date.now();
+  record.lastSeen = now;
+  users[username] = record;
+  writeLocalUsers(users);
+
+  const publicUser: PublicUser = {
+    username: record.username,
+    displayName: record.displayName,
+    avatarColor: record.avatarColor,
+    bio: record.bio || '',
+    createdAt: record.createdAt,
+    lastSeen: now,
+    isOnline: true,
+  };
+  p2pPublishHeartbeat(publicUser);
+
+  return {
+    ok: true,
+    session: {
+      token: `p2p:${username}:${now}`,
+      user: publicUser,
+    },
+  };
+}
+
+export function p2pPublishUser(user: PublicUser, salt?: string, passwordHash?: string) {
+  try {
+    const gun = getGun();
+    if (!gun) return;
+    const payload: Record<string, unknown> = {
+      username: user.username,
+      displayName: user.displayName,
+      avatarColor: user.avatarColor,
+      bio: user.bio || '',
+      createdAt: user.createdAt,
+      lastSeen: Date.now(),
+    };
+    if (salt && passwordHash) {
+      payload.salt = salt;
+      payload.passwordHash = passwordHash;
+    }
+    gun.get(gunNamespace).get('users').get(user.username).put(payload);
+  } catch {
+    // ignore relay errors
+  }
+}
+
+export function p2pUpdateLocalProfile(user: PublicUser) {
+  const users = readLocalUsers();
+  if (users[user.username]) {
+    users[user.username] = {
+      ...users[user.username],
+      displayName: user.displayName,
+      bio: user.bio,
+      avatarColor: user.avatarColor,
+      lastSeen: Date.now(),
+    };
+    writeLocalUsers(users);
+  }
+  p2pPublishHeartbeat(user);
+}
+
+export function p2pPublishHeartbeat(user: PublicUser) {
+  try {
+    const gun = getGun();
+    if (!gun) return;
+    gun.get(gunNamespace).get('users').get(user.username).put({
+      username: user.username,
+      displayName: user.displayName,
+      avatarColor: user.avatarColor,
+      bio: user.bio || '',
+      lastSeen: Date.now(),
+    });
+  } catch {
+    // ignore
+  }
+}
+
+export function p2pGetLocalPublicUsers(): PublicUser[] {
+  const map = readLocalUsers();
+  const now = Date.now();
+  return Object.values(map).map((r) => ({
+    username: r.username,
+    displayName: r.displayName,
+    avatarColor: r.avatarColor,
+    bio: r.bio || '',
+    createdAt: r.createdAt,
+    lastSeen: r.lastSeen,
+    isOnline: now - r.lastSeen < 60_000,
+  }));
+}
+
+export function p2pSubscribeUsers(onUser: (user: PublicUser) => void): () => void {
+  try {
+    const gun = getGun();
+    if (!gun) return () => undefined;
+    const node = gun.get(gunNamespace).get('users');
+    node.map().on((data) => {
+      if (!data || typeof data.username !== 'string') return;
+      const lastSeen = typeof data.lastSeen === 'number' ? data.lastSeen : 0;
+      onUser({
+        username: data.username,
+        displayName: typeof data.displayName === 'string' ? data.displayName : data.username,
+        avatarColor: typeof data.avatarColor === 'string' ? data.avatarColor : '#0F766E',
+        bio: typeof data.bio === 'string' ? data.bio : '',
+        createdAt: typeof data.createdAt === 'number' ? data.createdAt : lastSeen,
+        lastSeen,
+        isOnline: Date.now() - lastSeen < 60_000,
+      });
+    });
+    return () => {
+      try { node.map().off(); } catch { /* ignore */ }
+    };
+  } catch {
+    return () => undefined;
+  }
+}
+
+// --- Local persistent rooms & messages for instant offline-first APK experience ---
+export function getDefaultGlobalRoom(): ChatRoom {
+  const now = Date.now();
+  return {
+    id: GLOBAL_ROOM_ID,
+    type: 'global',
+    name: 'Global Lounge',
+    description: 'Open public room for everyone on PingMesh.',
+    avatarColor: '#0F766E',
+    isPrivate: false,
+    createdBy: 'system',
+    members: [],
+    createdAt: now,
+    lastMessageAt: now,
+    lastMessagePreview: 'Say hello to start chatting.',
+    lastMessageSender: '',
+  };
+}
+
+export function p2pLoadRooms(): ChatRoom[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_ROOMS_KEY);
+    const list = raw ? (JSON.parse(raw) as ChatRoom[]) : [];
+    const hasGlobal = list.some((r) => r.id === GLOBAL_ROOM_ID);
+    return hasGlobal ? list : [getDefaultGlobalRoom(), ...list];
+  } catch {
+    return [getDefaultGlobalRoom()];
+  }
+}
+
+export function p2pSaveRooms(rooms: ChatRoom[]) {
+  try {
+    localStorage.setItem(LOCAL_ROOMS_KEY, JSON.stringify(rooms));
+  } catch {
+    // ignore
+  }
+}
+
+export function p2pPublishGroup(room: ChatRoom) {
+  if (room.isPrivate) return;
+  try {
+    const gun = getGun();
+    if (!gun) return;
+    gun.get(gunNamespace).get('groups').get(room.id).put({
+      id: room.id,
+      type: room.type,
+      name: room.name,
+      description: room.description,
+      avatarColor: room.avatarColor,
+      isPrivate: room.isPrivate,
+      createdBy: room.createdBy,
+      membersJson: JSON.stringify(room.members),
+      createdAt: room.createdAt,
+      lastMessageAt: room.lastMessageAt,
+      lastMessagePreview: room.lastMessagePreview,
+      lastMessageSender: room.lastMessageSender,
+    });
+  } catch {
+    // ignore
+  }
+}
+
+export function p2pSubscribeGroups(onRoom: (room: ChatRoom) => void): () => void {
+  try {
+    const gun = getGun();
+    if (!gun) return () => undefined;
+    const node = gun.get(gunNamespace).get('groups');
+    node.map().on((data) => {
+      if (!data || typeof data.id !== 'string' || typeof data.name !== 'string') return;
+      let members: string[] = [];
+      try {
+        if (typeof data.membersJson === 'string') members = JSON.parse(data.membersJson);
+      } catch {
+        members = [];
+      }
+      onRoom({
+        id: data.id,
+        type: 'group',
+        name: data.name,
+        description: typeof data.description === 'string' ? data.description : '',
+        avatarColor: typeof data.avatarColor === 'string' ? data.avatarColor : '#0369A1',
+        isPrivate: Boolean(data.isPrivate),
+        createdBy: typeof data.createdBy === 'string' ? data.createdBy : '',
+        members: Array.isArray(members) ? members : [],
+        createdAt: typeof data.createdAt === 'number' ? data.createdAt : Date.now(),
+        lastMessageAt: typeof data.lastMessageAt === 'number' ? data.lastMessageAt : Date.now(),
+        lastMessagePreview: typeof data.lastMessagePreview === 'string' ? data.lastMessagePreview : '',
+        lastMessageSender: typeof data.lastMessageSender === 'string' ? data.lastMessageSender : '',
+      });
+    });
+    return () => {
+      try { node.map().off(); } catch { /* ignore */ }
+    };
+  } catch {
+    return () => undefined;
+  }
+}
+
+export function p2pLoadMessagesMap(): Record<string, ChatMessage[]> {
+  try {
+    const raw = localStorage.getItem(LOCAL_MSGS_KEY);
+    return raw ? (JSON.parse(raw) as Record<string, ChatMessage[]>) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function p2pSaveMessagesMap(map: Record<string, ChatMessage[]>) {
+  try {
+    // Cap cached messages per room to protect mobile storage quota
+    const trimmed: Record<string, ChatMessage[]> = {};
+    for (const [k, v] of Object.entries(map)) {
+      trimmed[k] = v.slice(-150);
+    }
+    localStorage.setItem(LOCAL_MSGS_KEY, JSON.stringify(trimmed));
+  } catch {
+    // ignore
+  }
 }
 
 // Mirror a message to the decentralized Gun.js graph so standalone APK / GitHub Pages peers sync directly
@@ -121,40 +585,6 @@ export function subscribeGunRoom(roomId: string, onMessage: (msg: ChatMessage) =
   } catch {
     return () => undefined;
   }
-}
-
-// Best-effort decentralized username check via Gun.js (~@username) with fast timeout
-export function checkUsernameOnGun(username: string, timeoutMs = 1500): Promise<boolean> {
-  return new Promise((resolve) => {
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        resolve(false);
-      }
-    }, timeoutMs);
-    try {
-      const gun = getGun();
-      if (!gun) {
-        clearTimeout(timer);
-        resolve(false);
-        return;
-      }
-      gun.get(`~@${username}`).once((data: unknown) => {
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          resolve(Boolean(data && typeof data === 'object'));
-        }
-      });
-    } catch {
-      if (!settled) {
-        settled = true;
-        clearTimeout(timer);
-        resolve(false);
-      }
-    }
-  });
 }
 
 // Direct browser-to-browser WebRTC DataChannel manager (zero server storage once connected)

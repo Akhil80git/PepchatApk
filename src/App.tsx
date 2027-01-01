@@ -10,10 +10,22 @@ import {
   getDmRoomId,
 } from './types';
 import {
+  GLOBAL_ROOM_ID,
   WebRTCMesh,
   broadcastToGunMesh,
   initGunMesh,
+  isLocalP2PToken,
   loadRelayPeers,
+  p2pGetLocalPublicUsers,
+  p2pLoadMessagesMap,
+  p2pLoadRooms,
+  p2pPublishGroup,
+  p2pPublishHeartbeat,
+  p2pSaveMessagesMap,
+  p2pSaveRooms,
+  p2pSubscribeGroups,
+  p2pSubscribeUsers,
+  p2pUpdateLocalProfile,
   saveRelayPeers,
   subscribeGunRoom,
 } from './lib/p2p';
@@ -30,7 +42,6 @@ import { SettingsModal } from './components/SettingsModal';
 const SESSION_KEY = 'pingmesh_session_v1';
 const THEME_KEY = 'pingmesh_theme_v1';
 const MUTE_KEY = 'pingmesh_mute_v1';
-const GLOBAL_ROOM_ID = 'global-lounge';
 
 function getApiBase(): string {
   if (typeof window === 'undefined') return '';
@@ -87,9 +98,11 @@ export default function App() {
     }
   });
 
-  const [users, setUsers] = useState<PublicUser[]>([]);
-  const [rooms, setRooms] = useState<ChatRoom[]>([]);
-  const [messagesByRoom, setMessagesByRoom] = useState<Record<string, ChatMessage[]>>({});
+  const [users, setUsers] = useState<PublicUser[]>(() => p2pGetLocalPublicUsers());
+  const [rooms, setRooms] = useState<ChatRoom[]>(() => p2pLoadRooms());
+  const [messagesByRoom, setMessagesByRoom] = useState<Record<string, ChatMessage[]>>(() =>
+    p2pLoadMessagesMap()
+  );
   const [unreadByRoom, setUnreadByRoom] = useState<Record<string, number>>({});
   const [typingByRoom, setTypingByRoom] = useState<Record<string, Record<string, string>>>({});
   const [activeRoomId, setActiveRoomId] = useState<string | null>(
@@ -116,6 +129,15 @@ export default function App() {
   mutedRef.current = muted;
   roomsRef.current = rooms;
   sessionRef.current = session;
+
+  // Persist rooms & messages locally so standalone APK always retains full history offline
+  useEffect(() => {
+    if (rooms.length > 0) p2pSaveRooms(rooms);
+  }, [rooms]);
+
+  useEffect(() => {
+    p2pSaveMessagesMap(messagesByRoom);
+  }, [messagesByRoom]);
 
   // Sync Tailwind v4 dark class on <html>
   useEffect(() => {
@@ -190,7 +212,6 @@ export default function App() {
 
       const me = sessionRef.current?.user;
       if (me && msg.sender !== me.username) {
-        // Trigger chime & alerts for newly received messages from others
         setTimeout(() => {
           if (!wasNew) return;
           const isViewingThis = activeRoomRef.current === msg.roomId && !document.hidden;
@@ -240,6 +261,13 @@ export default function App() {
       const payload = evt.data;
       if (payload?.type === 'chat:message' && payload.message) {
         appendMessageIdempotent(payload.message as ChatMessage);
+      } else if (payload?.type === 'room:updated' && payload.room) {
+        const room = payload.room as ChatRoom;
+        setRooms((prev) =>
+          prev.some((r) => r.id === room.id)
+            ? prev.map((r) => (r.id === room.id ? room : r))
+            : [...prev, room]
+        );
       }
     };
     return () => {
@@ -248,9 +276,77 @@ export default function App() {
     };
   }, [appendMessageIdempotent]);
 
-  // Bootstrap REST data + connect live WebSocket + WebRTC DataChannel signaling when logged in
+  // Decentralized Gun.js presence heartbeat, user directory & public group sync (powers standalone APKs!)
   useEffect(() => {
     if (!session) return;
+    p2pPublishHeartbeat(session.user);
+    const heartbeat = setInterval(() => {
+      if (sessionRef.current?.user) {
+        p2pPublishHeartbeat(sessionRef.current.user);
+      }
+    }, 25000);
+
+    const unsubUsers = p2pSubscribeUsers((remoteUser) => {
+      setUsers((prev) => {
+        const idx = prev.findIndex((u) => u.username === remoteUser.username);
+        if (idx === -1) return [...prev, remoteUser];
+        const existing = prev[idx];
+        // Never overwrite fresher WebSocket presence status if WS is connected
+        if (wsRef.current?.readyState === WebSocket.OPEN) {
+          return prev.map((u, i) =>
+            i === idx ? { ...u, lastSeen: Math.max(u.lastSeen, remoteUser.lastSeen) } : u
+          );
+        }
+        const merged = {
+          ...existing,
+          ...remoteUser,
+          lastSeen: Math.max(existing.lastSeen, remoteUser.lastSeen),
+          isOnline:
+            remoteUser.username === sessionRef.current?.user.username
+              ? true
+              : Date.now() - Math.max(existing.lastSeen, remoteUser.lastSeen) < 60_000,
+        };
+        const next = [...prev];
+        next[idx] = merged;
+        return next;
+      });
+    });
+
+    const unsubGroups = p2pSubscribeGroups((remoteRoom) => {
+      if (remoteRoom.isPrivate && !remoteRoom.members.includes(session.user.username)) return;
+      setRooms((prev) => {
+        const exists = prev.some((r) => r.id === remoteRoom.id);
+        if (exists) return prev;
+        return [...prev, remoteRoom];
+      });
+    });
+
+    return () => {
+      clearInterval(heartbeat);
+      unsubUsers();
+      unsubGroups();
+    };
+  }, [session?.token]);
+
+  // Bootstrap REST data + connect live WebSocket + WebRTC DataChannel signaling when logged in via relay server
+  useEffect(() => {
+    if (!session) return;
+    const isP2POnly = isLocalP2PToken(session.token);
+    if (isP2POnly) {
+      // Ensure self is in users list and Global Lounge exists
+      setUsers((prev) => {
+        const local = p2pGetLocalPublicUsers();
+        const map = new Map<string, PublicUser>();
+        for (const u of [...local, ...prev, { ...session.user, isOnline: true }]) {
+          map.set(u.username, u);
+        }
+        return Array.from(map.values());
+      });
+      setRooms((prev) => (prev.length > 0 ? prev : p2pLoadRooms()));
+      setWsConnected(false);
+      return;
+    }
+
     let cancelled = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let pingTimer: ReturnType<typeof setInterval> | null = null;
@@ -267,7 +363,8 @@ export default function App() {
           setSession(null);
           return;
         }
-        if (!res.ok) return;
+        const ct = res.headers.get('content-type') || '';
+        if (!res.ok || !ct.includes('application/json')) return;
         const data = await res.json();
         if (cancelled) return;
         setUsers(data.users || []);
@@ -303,7 +400,12 @@ export default function App() {
 
     const connectWs = () => {
       if (cancelled) return;
-      const ws = new WebSocket(getWsUrl());
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(getWsUrl());
+      } catch {
+        return;
+      }
       wsRef.current = ws;
 
       ws.onopen = () => {
@@ -429,7 +531,7 @@ export default function App() {
         setWsConnected(false);
         if (pingTimer) clearInterval(pingTimer);
         if (!cancelled) {
-          reconnectTimer = setTimeout(connectWs, 2000);
+          reconnectTimer = setTimeout(connectWs, 2500);
         }
       };
     };
@@ -488,13 +590,21 @@ export default function App() {
       // ignore
     }
     setSession(nextSession);
+    setUsers((prev) => {
+      if (prev.some((u) => u.username === nextSession.user.username)) return prev;
+      return [...prev, { ...nextSession.user, isOnline: true }];
+    });
+    setRooms((prev) => (prev.length > 0 ? prev : p2pLoadRooms()));
     if (window.innerWidth >= 768) {
       setActiveRoomId(GLOBAL_ROOM_ID);
+    } else {
+      // On mobile APK, go directly into the chat list (or Global Lounge feel)
+      setActiveRoomId(null);
     }
   }, []);
 
   const handleLogout = useCallback(async () => {
-    if (session) {
+    if (session && !isLocalP2PToken(session.token)) {
       try {
         await fetch(`${getApiBase()}/api/logout`, {
           method: 'POST',
@@ -506,9 +616,6 @@ export default function App() {
     }
     localStorage.removeItem(SESSION_KEY);
     setSession(null);
-    setUsers([]);
-    setRooms([]);
-    setMessagesByRoom({});
     setUnreadByRoom({});
     setActiveRoomId(null);
     setShowSettings(false);
@@ -518,31 +625,56 @@ export default function App() {
     async (targetUsername: string) => {
       if (!session) return;
       const expectedId = getDmRoomId(session.user.username, targetUsername);
-      try {
-        const res = await fetch(`${getApiBase()}/api/dm/open`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${session.token}`,
-          },
-          body: JSON.stringify({ targetUsername }),
-        });
-        if (res.ok) {
-          const data = await res.json();
-          setRooms((prev) => {
-            if (prev.some((r) => r.id === data.room.id)) return prev;
-            return [...prev, data.room];
+
+      if (!isLocalP2PToken(session.token)) {
+        try {
+          const res = await fetch(`${getApiBase()}/api/dm/open`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${session.token}`,
+            },
+            body: JSON.stringify({ targetUsername }),
           });
-          setMessagesByRoom((prev) => ({
-            ...prev,
-            [data.room.id]: data.messages || [],
-          }));
-          handleSelectRoom(data.room.id);
-          return;
+          if (res.ok) {
+            const data = await res.json();
+            setRooms((prev) => {
+              if (prev.some((r) => r.id === data.room.id)) return prev;
+              return [...prev, data.room];
+            });
+            setMessagesByRoom((prev) => ({
+              ...prev,
+              [data.room.id]: data.messages || [],
+            }));
+            handleSelectRoom(data.room.id);
+            return;
+          }
+        } catch {
+          // Fall back to local/P2P DM room creation
         }
-      } catch {
-        // Fallback open deterministically
       }
+
+      setRooms((prev) => {
+        if (prev.some((r) => r.id === expectedId)) return prev;
+        const now = Date.now();
+        return [
+          ...prev,
+          {
+            id: expectedId,
+            type: 'dm',
+            name: `${session.user.username} & ${targetUsername}`,
+            description: 'Direct private chat',
+            avatarColor: '#0F766E',
+            isPrivate: true,
+            createdBy: session.user.username,
+            members: [session.user.username, targetUsername].sort(),
+            createdAt: now,
+            lastMessageAt: now,
+            lastMessagePreview: '',
+            lastMessageSender: '',
+          },
+        ];
+      });
       handleSelectRoom(expectedId);
     },
     [session, handleSelectRoom]
@@ -562,7 +694,7 @@ export default function App() {
         timestamp: Date.now(),
         replyTo,
         reactions: {},
-        transport: 'local',
+        transport: 'p2p',
       };
 
       // Optimistic local delivery
@@ -573,13 +705,10 @@ export default function App() {
       if (room?.type === 'dm') {
         const other = room.members.find((m) => m !== session.user.username);
         if (other && meshRef.current?.isPeerConnected(other)) {
-          const sentDirect = meshRef.current.sendDirect(other, {
+          meshRef.current.sendDirect(other, {
             type: 'chat:message',
             message: { ...message, transport: 'webrtc' },
           });
-          if (sentDirect) {
-            message.transport = 'webrtc';
-          }
         }
       }
 
@@ -596,7 +725,7 @@ export default function App() {
         );
       }
 
-      // Mirror to Gun.js decentralized mesh + same-device BroadcastChannel
+      // Always mirror to Gun.js decentralized mesh + same-device BroadcastChannel
       broadcastToGunMesh(message);
       broadcastRef.current?.postMessage({ type: 'chat:message', message });
     },
@@ -610,7 +739,29 @@ export default function App() {
         wsRef.current.send(
           JSON.stringify({ type: 'chat:reaction', roomId, messageId, emoji })
         );
+        return;
       }
+      // Local/P2P optimistic reaction toggle
+      setMessagesByRoom((prev) => {
+        const list = prev[roomId];
+        if (!list) return prev;
+        return {
+          ...prev,
+          [roomId]: list.map((m) => {
+            if (m.id !== messageId) return m;
+            const reactions = { ...(m.reactions || {}) };
+            const cur = reactions[emoji] || [];
+            if (cur.includes(session.user.username)) {
+              const next = cur.filter((u) => u !== session.user.username);
+              if (next.length === 0) delete reactions[emoji];
+              else reactions[emoji] = next;
+            } else {
+              reactions[emoji] = [...cur, session.user.username];
+            }
+            return { ...m, reactions };
+          }),
+        };
+      });
     },
     [session]
   );
@@ -630,20 +781,55 @@ export default function App() {
       members: string[];
     }) => {
       if (!session) return;
-      const res = await fetch(`${getApiBase()}/api/groups`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${session.token}`,
-        },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Could not create group');
-      setRooms((prev) =>
-        prev.some((r) => r.id === data.room.id) ? prev : [...prev, data.room]
-      );
-      setActiveRoomId(data.room.id);
+
+      if (!isLocalP2PToken(session.token)) {
+        try {
+          const res = await fetch(`${getApiBase()}/api/groups`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${session.token}`,
+            },
+            body: JSON.stringify(payload),
+          });
+          const ct = res.headers.get('content-type') || '';
+          if (ct.includes('application/json')) {
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || 'Could not create group');
+            setRooms((prev) =>
+              prev.some((r) => r.id === data.room.id) ? prev : [...prev, data.room]
+            );
+            p2pPublishGroup(data.room);
+            setActiveRoomId(data.room.id);
+            return;
+          }
+        } catch (err) {
+          if (err instanceof Error && err.message !== 'Failed to fetch') {
+            throw err;
+          }
+        }
+      }
+
+      // Serverless P2P group creation
+      const now = Date.now();
+      const newRoom: ChatRoom = {
+        id: `grp:${genId().slice(0, 12)}`,
+        type: 'group',
+        name: payload.name,
+        description: payload.description,
+        avatarColor: payload.avatarColor,
+        isPrivate: payload.isPrivate,
+        createdBy: session.user.username,
+        members: Array.from(new Set([session.user.username, ...payload.members])),
+        createdAt: now,
+        lastMessageAt: now,
+        lastMessagePreview: `Group created by ${session.user.displayName}`,
+        lastMessageSender: session.user.username,
+      };
+      setRooms((prev) => [...prev, newRoom]);
+      p2pPublishGroup(newRoom);
+      broadcastRef.current?.postMessage({ type: 'room:updated', room: newRoom });
+      setActiveRoomId(newRoom.id);
     },
     [session]
   );
@@ -651,18 +837,32 @@ export default function App() {
   const handleJoinGroup = useCallback(
     async (roomId: string) => {
       if (!session) return;
-      const res = await fetch(`${getApiBase()}/api/groups/${encodeURIComponent(roomId)}/join`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${session.token}` },
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setRooms((prev) => prev.map((r) => (r.id === roomId ? data.room : r)));
-        setMessagesByRoom((prev) => ({
-          ...prev,
-          [roomId]: data.messages || prev[roomId] || [],
-        }));
+      if (!isLocalP2PToken(session.token)) {
+        try {
+          const res = await fetch(`${getApiBase()}/api/groups/${encodeURIComponent(roomId)}/join`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${session.token}` },
+          });
+          if (res.ok) {
+            const data = await res.json();
+            setRooms((prev) => prev.map((r) => (r.id === roomId ? data.room : r)));
+            setMessagesByRoom((prev) => ({
+              ...prev,
+              [roomId]: data.messages || prev[roomId] || [],
+            }));
+            return;
+          }
+        } catch {
+          // fall back to local join
+        }
       }
+      setRooms((prev) =>
+        prev.map((r) =>
+          r.id === roomId && !r.members.includes(session.user.username)
+            ? { ...r, members: [...r.members, session.user.username] }
+            : r
+        )
+      );
     },
     [session]
   );
@@ -670,18 +870,32 @@ export default function App() {
   const handleAddMemberToGroup = useCallback(
     async (roomId: string, username: string) => {
       if (!session) return;
-      const res = await fetch(`${getApiBase()}/api/groups/${encodeURIComponent(roomId)}/members`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${session.token}`,
-        },
-        body: JSON.stringify({ username }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setRooms((prev) => prev.map((r) => (r.id === roomId ? data.room : r)));
+      if (!isLocalP2PToken(session.token)) {
+        try {
+          const res = await fetch(`${getApiBase()}/api/groups/${encodeURIComponent(roomId)}/members`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${session.token}`,
+            },
+            body: JSON.stringify({ username }),
+          });
+          if (res.ok) {
+            const data = await res.json();
+            setRooms((prev) => prev.map((r) => (r.id === roomId ? data.room : r)));
+            return;
+          }
+        } catch {
+          // fall back
+        }
       }
+      setRooms((prev) =>
+        prev.map((r) =>
+          r.id === roomId && !r.members.includes(username)
+            ? { ...r, members: [...r.members, username] }
+            : r
+        )
+      );
     },
     [session]
   );
@@ -689,10 +903,16 @@ export default function App() {
   const handleLeaveGroup = useCallback(
     async (roomId: string) => {
       if (!session) return;
-      await fetch(`${getApiBase()}/api/groups/${encodeURIComponent(roomId)}/leave`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${session.token}` },
-      });
+      if (!isLocalP2PToken(session.token)) {
+        try {
+          await fetch(`${getApiBase()}/api/groups/${encodeURIComponent(roomId)}/leave`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${session.token}` },
+          });
+        } catch {
+          // ignore
+        }
+      }
       setRooms((prev) =>
         prev
           .map((r) =>
@@ -712,20 +932,41 @@ export default function App() {
   const handleUpdateProfile = useCallback(
     async (payload: { displayName: string; bio: string; avatarColor: string }) => {
       if (!session) return;
-      const res = await fetch(`${getApiBase()}/api/profile`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${session.token}`,
-        },
-        body: JSON.stringify(payload),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const nextSession = { ...session, user: data.user };
-        setSession(nextSession);
-        localStorage.setItem(SESSION_KEY, JSON.stringify(nextSession));
+      if (!isLocalP2PToken(session.token)) {
+        try {
+          const res = await fetch(`${getApiBase()}/api/profile`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${session.token}`,
+            },
+            body: JSON.stringify(payload),
+          });
+          if (res.ok) {
+            const data = await res.json();
+            const nextSession = { ...session, user: data.user };
+            setSession(nextSession);
+            localStorage.setItem(SESSION_KEY, JSON.stringify(nextSession));
+            p2pUpdateLocalProfile(data.user);
+            return;
+          }
+        } catch {
+          // fall back
+        }
       }
+      const updatedUser: PublicUser = {
+        ...session.user,
+        displayName: payload.displayName,
+        bio: payload.bio,
+        avatarColor: payload.avatarColor,
+      };
+      const nextSession = { ...session, user: updatedUser };
+      setSession(nextSession);
+      localStorage.setItem(SESSION_KEY, JSON.stringify(nextSession));
+      setUsers((prev) =>
+        prev.map((u) => (u.username === updatedUser.username ? updatedUser : u))
+      );
+      p2pUpdateLocalProfile(updatedUser);
     },
     [session]
   );
@@ -737,13 +978,19 @@ export default function App() {
   }, []);
 
   const networkStatus: NetworkStatus = {
-    mode: wsConnected ? 'connected' : navigator.onLine ? 'connecting' : 'offline',
+    mode: wsConnected
+      ? 'connected'
+      : relays.length > 0 && navigator.onLine
+      ? 'p2p-only'
+      : navigator.onLine
+      ? 'connecting'
+      : 'offline',
     wsConnected,
     gunConnected: relays.length > 0,
     webrtcPeers,
     relayUrls: relays,
-    onlineCount: users.filter((u) => u.isOnline).length,
-    totalUsers: users.length,
+    onlineCount: Math.max(1, users.filter((u) => u.isOnline).length),
+    totalUsers: Math.max(1, users.length),
   };
 
   if (!session) {
