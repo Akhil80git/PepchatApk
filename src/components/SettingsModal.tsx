@@ -359,19 +359,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div className="space-y-5">
               <div className="rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 space-y-2 text-xs">
                 <div className="flex items-center justify-between">
-                  <span className="text-slate-500 dark:text-slate-400">Live relay socket</span>
-                  <span className="font-medium text-slate-900 dark:text-white">
-                    {networkStatus.wsConnected ? 'Connected' : 'Reconnecting'}
+                  <span className="text-slate-500 dark:text-slate-400">Architecture</span>
+                  <span className="font-medium text-teal-700 dark:text-teal-400">
+                    Serverless P2P · No Backend
                   </span>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span className="text-slate-500 dark:text-slate-400">Active WebRTC direct peers</span>
+                  <span className="text-slate-500 dark:text-slate-400">Gun.js relay peers</span>
                   <span className="font-mono tabular-nums text-slate-900 dark:text-white">
-                    {networkStatus.webrtcPeers.length}
+                    {networkStatus.relayUrls.length} configured
                   </span>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span className="text-slate-500 dark:text-slate-400">Users online now</span>
+                  <span className="text-slate-500 dark:text-slate-400">Users seen online</span>
                   <span className="font-mono tabular-nums text-slate-900 dark:text-white">
                     {networkStatus.onlineCount} / {networkStatus.totalUsers}
                   </span>

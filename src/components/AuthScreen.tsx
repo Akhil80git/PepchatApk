@@ -27,14 +27,12 @@ import {
 import { usePWAInstall } from '../lib/usePWAInstall';
 
 interface AuthScreenProps {
-  apiBase: string;
   isDark: boolean;
   onToggleTheme: () => void;
   onAuthenticated: (session: AuthSession) => void;
 }
 
 export const AuthScreen: React.FC<AuthScreenProps> = ({
-  apiBase,
   isDark,
   onToggleTheme,
   onAuthenticated,
@@ -56,7 +54,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [error, setError] = useState('');
   const { isInstallable, isInstalled, install } = usePWAInstall();
 
-  // Live duplicate username check (authoritative server + local registry + Gun.js P2P graph)
+  // Instant serverless duplicate username check (localStorage + Gun.js P2P mesh)
   useEffect(() => {
     if (mode !== 'register') {
       setNameStatus({ state: 'idle', message: '' });
@@ -91,31 +89,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     setCheckingName(true);
 
     const timer = setTimeout(async () => {
-      try {
-        const res = await fetch(
-          `${apiBase}/api/check-username?username=${encodeURIComponent(clean)}`
-        );
-        const contentType = res.headers.get('content-type') || '';
-        if (res.ok && contentType.includes('application/json')) {
-          const data = (await res.json()) as {
-            available: boolean;
-            reason?: string;
-          };
-          if (cancelled) return;
-          if (!data.available) {
-            setNameStatus({
-              state: 'taken',
-              message: data.reason || 'Username already registered — choose another',
-            });
-            setCheckingName(false);
-            return;
-          }
-        }
-      } catch {
-        // Standalone APK / offline — continue with Gun.js decentralized check
-      }
-
-      const takenOnGun = await checkUsernameOnGun(clean, 700);
+      const takenOnGun = await checkUsernameOnGun(clean, 550);
       if (cancelled) return;
       if (takenOnGun) {
         setNameStatus({
@@ -129,13 +103,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         });
       }
       setCheckingName(false);
-    }, 300);
+    }, 200);
 
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [username, mode, apiBase]);
+  }, [username, mode]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -161,46 +135,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
     setSubmitting(true);
 
-    // 1. Try authoritative HTTP relay server first (when hosted with server.ts or RELAY_URL set)
-    try {
-      const endpoint = mode === 'register' ? '/api/register' : '/api/login';
-      const payload =
-        mode === 'register'
-          ? {
-              username: clean,
-              displayName: displayName.trim() || clean,
-              password,
-              avatarColor,
-            }
-          : { username: clean, password };
-
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 3500);
-      const res = await fetch(`${apiBase}${endpoint}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-        signal: controller.signal,
-      });
-      clearTimeout(timeout);
-
-      const contentType = res.headers.get('content-type') || '';
-      if (contentType.includes('application/json')) {
-        const data = await res.json();
-        if (!res.ok) {
-          setError(data.error || 'Could not authenticate. Please try again.');
-          setSubmitting(false);
-          return;
-        }
-        onAuthenticated({ token: data.token, user: data.user });
-        return;
-      }
-    } catch {
-      // No HTTP server reachable (e.g. standalone Android APK / GitHub Pages) -> fall back seamlessly to P2P mode
-    }
-
-    // 2. Seamless Serverless P2P Mode (Gun.js + local salted SHA-256 account store)
-    const fallbackResult =
+    const result =
       mode === 'register'
         ? await p2pRegisterAccount({
             username: clean,
@@ -213,13 +148,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             password,
           });
 
-    if (!fallbackResult.ok) {
-      setError(fallbackResult.error);
+    if (!result.ok) {
+      setError(result.error);
       setSubmitting(false);
       return;
     }
 
-    onAuthenticated(fallbackResult.session);
+    onAuthenticated(result.session);
   };
 
   return (
@@ -265,17 +200,17 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       {/* Main layout: native single-screen app form on mobile, clean split layout on desktop */}
       <main className="flex-1 flex flex-col lg:items-center lg:justify-center px-5 pt-4 pb-8 sm:p-8 lg:p-12 pb-safe">
         <div className="w-full max-w-5xl grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-16 items-center my-auto lg:my-0">
-          {/* Desktop-only editorial column (hidden on mobile APK so app opens straight into Sign Up!) */}
+          {/* Desktop-only editorial column (hidden on mobile APK) */}
           <div className="hidden lg:block lg:col-span-6 space-y-8">
             <div className="space-y-4">
               <p className="text-xs font-medium text-teal-700 dark:text-teal-400 tracking-wide">
-                WebRTC · Gun.js P2P · Free Forever
+                Serverless · Gun.js P2P · Local Storage
               </p>
               <h1 className="font-display text-5xl font-bold tracking-tight leading-[1.08] text-slate-900 dark:text-white [text-wrap:balance]">
-                Instant messaging built to run at zero cost.
+                Zero-backend chat that runs directly in your app.
               </h1>
               <p className="text-base text-slate-600 dark:text-slate-400 leading-relaxed max-w-lg">
-                Message anyone directly, create public or private groups, see who is online in real time, and ship the exact same app to GitHub Pages or Android APK.
+                No server setup, no API keys, no monthly bill. Accounts stay stored locally with encrypted hashes and sync live across devices via Gun.js P2P relays.
               </p>
             </div>
 
@@ -286,7 +221,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   Direct & Instant
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                  Real-time delivery with sound chimes, typing indicators, and replies.
+                  Real-time delivery with sound chimes, reactions, and replies.
                 </p>
               </div>
               <div className="space-y-1.5">
@@ -301,10 +236,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               <div className="space-y-1.5">
                 <Radio className="h-5 w-5 text-teal-700 dark:text-teal-400" strokeWidth={1.8} />
                 <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  P2P Mesh Sync
+                  No Server Needed
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                  Connects through WebRTC DataChannels, Gun.js relays, and local fallback.
+                  Works identically on GitHub Pages, web preview, and Android APK.
                 </p>
               </div>
             </div>
@@ -312,7 +247,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
           {/* Auth surface: full-bleed native form on mobile, elevated card on desktop */}
           <div className="lg:col-span-6 w-full max-w-md lg:ml-auto mx-auto">
-            {/* Compact mobile hero greeting */}
             <div className="lg:hidden mb-6 space-y-1">
               <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
                 {mode === 'register' ? 'Create your account' : 'Welcome back'}
@@ -325,7 +259,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             </div>
 
             <div className="bg-transparent lg:bg-white lg:dark:bg-[#121922] lg:border lg:border-slate-200 lg:dark:border-slate-800 lg:rounded-2xl lg:p-8 lg:shadow-sm">
-              {/* Segmented mode switch */}
               <div
                 className="grid grid-cols-2 gap-1 p-1 bg-slate-100 dark:bg-slate-900 rounded-2xl mb-6"
                 role="tablist"

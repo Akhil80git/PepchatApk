@@ -1,18 +1,13 @@
-# PingMesh — Auto GitHub Actions APK Build
+# PingMesh — Pure Serverless APK (Zero Backend)
 
-This repo includes `.github/workflows/build-apk.yml` so pushing to GitHub **automatically builds an Android APK** for ₹0.
+This app runs **100% client-side with zero backend server**:
+- Accounts, encrypted password hashes, groups, and chat history persist in `localStorage`.
+- Same-device multi-tab sync uses `BroadcastChannel`.
+- Cross-device sync uses free public **Gun.js P2P relay nodes** (configurable inside **Settings → P2P & APK**).
+- GitHub Actions (`.github/workflows/build-apk.yml`) automatically builds `PingMesh.apk` whenever you push to `main` or `master`.
 
-## How to download your APK after pushing to GitHub
-1. Push this code to your GitHub repo (`main` or `master` branch).
-2. Open your repo on GitHub → click the **Actions** tab.
-3. Click the running/completed **Build Android APK** workflow.
-4. Scroll to **Artifacts** → click **PingMesh-Android-APK** to download `PingMesh.apk`.
-5. Share `PingMesh.apk` with anyone to install on Android!
-
-## Optional: Connect your APK to a free live server
-1. Deploy this repo on **Render / Railway / Koyeb** free tier (`npm run build && NODE_ENV=production npm start`).
-2. Copy the live URL (e.g. `https://your-pingmesh.onrender.com`).
-3. On GitHub → **Settings → Secrets and variables → Actions → Variables** → add:
-   - Name: `RELAY_URL`
-   - Value: `https://your-pingmesh.onrender.com`
-4. Re-run the **Build Android APK** workflow (or push a new commit). Your APK will connect to your live server automatically!
+## Download your APK
+1. Push to GitHub (`main` / `master`).
+2. Go to **GitHub → Actions → Build Android APK** (wait for the latest green checkmark).
+3. Under **Artifacts**, download **PingMesh-Android-APK** (`PingMesh.apk`).
+4. Install it on Android (uninstall any older test APK first).
