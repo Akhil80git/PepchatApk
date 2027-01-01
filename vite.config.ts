@@ -21,13 +21,17 @@ const moduleExclude = (match: string) => {
   };
 };
 
+const isCapacitorBuild = process.env.CAPACITOR_BUILD === 'true';
+
 export default defineConfig(() => {
   return {
     plugins: [
       react(),
       tailwindcss(),
       moduleExclude('text-encoding'),
-      VitePWA({
+      ...(!isCapacitorBuild
+        ? [
+            VitePWA({
         registerType: 'autoUpdate',
         includeAssets: ['icon.svg', 'apple-touch-icon.png'],
         manifest: {
@@ -99,7 +103,9 @@ export default defineConfig(() => {
         devOptions: {
           enabled: false,
         },
-      }),
+          }),
+          ]
+        : []),
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." still resolve in production builds.
       {

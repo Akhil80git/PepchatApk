@@ -61,6 +61,7 @@ jobs:
       - name: Build web app (dist/)
         env:
           VITE_RELAY_URL: ${{ github.event.inputs.relay_url || vars.RELAY_URL || '' }}
+          CAPACITOR_BUILD: 'true'
           CI: 'false'
         run: npm run build
 
@@ -70,11 +71,24 @@ jobs:
           rm -rf android
           npx cap add android
 
-      - name: Apply PingMesh launcher icons & app permissions
+      - name: Apply PingMesh version, launcher icons & app permissions
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
         run: |
           python3 -m pip install --break-system-packages --quiet pillow || python3 -m pip install --quiet pillow || true
           python3 - <<'EOF'
-          import os, shutil
+          import os, re, shutil
+
+          build_num = os.environ.get("BUILD_NUMBER", "2")
+          gradle_path = "android/app/build.gradle"
+          if os.path.exists(gradle_path):
+              with open(gradle_path, "r") as f:
+                  gradle = f.read()
+              gradle = re.sub(r"versionCode\s+\d+", f"versionCode {build_num}", gradle)
+              gradle = re.sub(r'versionName\s+"[^"]+"', f'versionName "2.{build_num}"', gradle)
+              with open(gradle_path, "w") as f:
+                  f.write(gradle)
+              print(f"Set Android version to 2.{build_num} (versionCode {build_num})")
 
           src = "public/pwa-512x512.png"
           fallback = "public/pwa-192x192.png"
