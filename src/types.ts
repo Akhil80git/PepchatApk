@@ -23,6 +23,8 @@ export interface ChatRoom {
   lastMessageAt: number;
   lastMessagePreview: string;
   lastMessageSender: string;
+  isPinned?: boolean;
+  isMuted?: boolean;
 }
 
 export interface ReplyRef {
@@ -32,6 +34,8 @@ export interface ReplyRef {
   text: string;
 }
 
+export type MessageKind = 'text' | 'image' | 'audio';
+
 export interface ChatMessage {
   id: string;
   roomId: string;
@@ -40,8 +44,15 @@ export interface ChatMessage {
   senderColor: string;
   text: string;
   timestamp: number;
+  kind?: MessageKind;
+  imageData?: string;
+  audioData?: string;
+  audioDuration?: number;
   replyTo?: ReplyRef;
   reactions: Record<string, string[]>; // emoji -> array of usernames
+  editedAt?: number;
+  deleted?: boolean;
+  synced?: boolean;
   transport?: 'relay' | 'p2p' | 'webrtc' | 'local';
 }
 

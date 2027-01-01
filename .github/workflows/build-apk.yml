@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       relay_url:
-        description: 'Optional backend/relay URL (e.g. https://your-app.onrender.com)'
+        description: 'Optional custom Gun.js relay URL'
         required: false
         default: ''
 
@@ -19,7 +19,7 @@ permissions:
 
 jobs:
   build-apk:
-    name: Build PingMesh APK
+    name: Build PingMesh Full Native APK
     runs-on: ubuntu-latest
 
     steps:
@@ -58,20 +58,30 @@ jobs:
       - name: Install dependencies
         run: npm install --legacy-peer-deps
 
-      - name: Build web app (dist/)
+      - name: Build web app (dist/ — no stale service worker for APK)
         env:
           VITE_RELAY_URL: ${{ github.event.inputs.relay_url || vars.RELAY_URL || '' }}
           CAPACITOR_BUILD: 'true'
           CI: 'false'
         run: npm run build
 
-      - name: Install Capacitor & generate Android project
+      - name: Install Capacitor & full native Android plugins
         run: |
-          npm install --no-save --legacy-peer-deps @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
+          npm install --no-save --legacy-peer-deps \
+            @capacitor/core@7 \
+            @capacitor/cli@7 \
+            @capacitor/android@7 \
+            @capacitor/app@7 \
+            @capacitor/status-bar@7 \
+            @capacitor/splash-screen@7 \
+            @capacitor/haptics@7 \
+            @capacitor/keyboard@7 \
+            @capacitor/local-notifications@7 \
+            @capacitor/share@7
           rm -rf android
           npx cap add android
 
-      - name: Apply PingMesh version, launcher icons & app permissions
+      - name: Configure native version, icons, permissions & edge-to-edge fix
         env:
           BUILD_NUMBER: ${{ github.run_number }}
         run: |
@@ -79,16 +89,16 @@ jobs:
           python3 - <<'EOF'
           import os, re, shutil
 
-          build_num = os.environ.get("BUILD_NUMBER", "2")
+          build_num = os.environ.get("BUILD_NUMBER", "3")
           gradle_path = "android/app/build.gradle"
           if os.path.exists(gradle_path):
               with open(gradle_path, "r") as f:
                   gradle = f.read()
               gradle = re.sub(r"versionCode\s+\d+", f"versionCode {build_num}", gradle)
-              gradle = re.sub(r'versionName\s+"[^"]+"', f'versionName "2.{build_num}"', gradle)
+              gradle = re.sub(r'versionName\s+"[^"]+"', f'versionName "3.{build_num}"', gradle)
               with open(gradle_path, "w") as f:
                   f.write(gradle)
-              print(f"Set Android version to 2.{build_num} (versionCode {build_num})")
+              print(f"Android APK version set to 3.{build_num} (versionCode {build_num})")
 
           src = "public/pwa-512x512.png"
           fallback = "public/pwa-192x192.png"
@@ -119,14 +129,30 @@ jobs:
                       for name in ("ic_launcher.png", "ic_launcher_round.png", "ic_launcher_foreground.png"):
                           shutil.copy2(fallback, os.path.join(out_dir, name))
 
+          # Add native permissions for voice notes, notifications, haptics & internet
           manifest_path = "android/app/src/main/AndroidManifest.xml"
           if os.path.exists(manifest_path):
               with open(manifest_path, "r") as f:
                   xml = f.read()
               if "usesCleartextTraffic" not in xml:
                   xml = xml.replace("<application", '<application android:usesCleartextTraffic="true"', 1)
+              perms = [
+                  'android.permission.INTERNET',
+                  'android.permission.RECORD_AUDIO',
+                  'android.permission.MODIFY_AUDIO_SETTINGS',
+                  'android.permission.VIBRATE',
+                  'android.permission.POST_NOTIFICATIONS',
+              ]
+              for perm in perms:
+                  if perm not in xml:
+                      xml = xml.replace(
+                          "<application",
+                          f'    <uses-permission android:name="{perm}" />\n    <application',
+                          1,
+                      )
               with open(manifest_path, "w") as f:
                   f.write(xml)
+              print("Patched AndroidManifest.xml with full chat permissions.")
 
           # Prevent Android 15 (API 35) edge-to-edge WebView overlap behind clock/battery bar
           styles_path = "android/app/src/main/res/values/styles.xml"
@@ -150,10 +176,10 @@ jobs:
                   )
                   with open(styles_path, "w") as f:
                       f.write(styles)
-              print("Patched styles.xml to disable edge-to-edge overlap.")
+              print("Patched styles.xml for clean non-overlapping status bar.")
           EOF
 
-      - name: Sync Capacitor web assets to Android
+      - name: Sync Capacitor web assets & native plugins to Android
         run: npx cap sync android
 
       - name: Build Debug APK

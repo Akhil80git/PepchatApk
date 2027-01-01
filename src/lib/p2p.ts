@@ -546,10 +546,18 @@ export function broadcastToGunMesh(message: ChatMessage) {
         senderColor: message.senderColor,
         text: message.text,
         timestamp: message.timestamp,
+        kind: message.kind || 'text',
+        imageData: message.imageData || '',
+        audioData: message.audioData || '',
+        audioDuration: message.audioDuration || 0,
+        editedAt: message.editedAt || 0,
+        deleted: Boolean(message.deleted),
+        reactionsJson: JSON.stringify(message.reactions || {}),
+        replyToJson: message.replyTo ? JSON.stringify(message.replyTo) : '',
         transport: 'p2p',
       });
   } catch {
-    // Gun relay failures never block local or WebSocket messaging
+    // Gun relay failures never block local or IndexedDB messaging
   }
 }
 
@@ -560,17 +568,42 @@ export function subscribeGunRoom(roomId: string, onMessage: (msg: ChatMessage) =
     if (!gun) return () => undefined;
     const node = gun.get(gunNamespace).get('rooms').get(roomId).get('messages');
     const handler = (data: Record<string, unknown> | undefined) => {
-      if (!data || typeof data.id !== 'string' || typeof data.text !== 'string') return;
-      if (typeof data.sender !== 'string') return;
+      if (!data || typeof data.id !== 'string' || typeof data.sender !== 'string') return;
+      let reactions: Record<string, string[]> = {};
+      let replyTo: ChatMessage['replyTo'];
+      try {
+        if (typeof data.reactionsJson === 'string' && data.reactionsJson) {
+          reactions = JSON.parse(data.reactionsJson);
+        }
+      } catch {
+        reactions = {};
+      }
+      try {
+        if (typeof data.replyToJson === 'string' && data.replyToJson) {
+          replyTo = JSON.parse(data.replyToJson);
+        }
+      } catch {
+        replyTo = undefined;
+      }
+      const kind: ChatMessage['kind'] =
+        data.kind === 'image' || data.kind === 'audio' ? data.kind : 'text';
       onMessage({
         id: data.id,
         roomId,
         sender: data.sender,
         senderName: typeof data.senderName === 'string' ? data.senderName : data.sender,
         senderColor: typeof data.senderColor === 'string' ? data.senderColor : '#0F766E',
-        text: data.text,
+        text: typeof data.text === 'string' ? data.text : '',
         timestamp: typeof data.timestamp === 'number' ? data.timestamp : Date.now(),
-        reactions: {},
+        kind,
+        imageData: typeof data.imageData === 'string' && data.imageData ? data.imageData : undefined,
+        audioData: typeof data.audioData === 'string' && data.audioData ? data.audioData : undefined,
+        audioDuration: typeof data.audioDuration === 'number' && data.audioDuration > 0 ? data.audioDuration : undefined,
+        editedAt: typeof data.editedAt === 'number' && data.editedAt > 0 ? data.editedAt : undefined,
+        deleted: Boolean(data.deleted),
+        replyTo,
+        reactions,
+        synced: true,
         transport: 'p2p',
       });
     };

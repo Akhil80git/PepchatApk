@@ -11,6 +11,7 @@ import {
   Check,
   LogOut,
   Smartphone,
+  Upload,
 } from 'lucide-react';
 import {
   AVATAR_PALETTE,
@@ -24,6 +25,7 @@ import {
   requestBrowserNotificationPermission,
 } from '../lib/notifications';
 import { usePWAInstall } from '../lib/usePWAInstall';
+import { dbExportSnapshot, dbImportSnapshot } from '../lib/db';
 
 interface SettingsModalProps {
   open: boolean;
@@ -72,6 +74,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   );
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [showIOSGuide, setShowIOSGuide] = useState(false);
+  const [backupStatus, setBackupStatus] = useState<string | null>(null);
+  const importInputRef = React.useRef<HTMLInputElement | null>(null);
 
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
 
@@ -109,13 +113,48 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setTimeout(() => setCopiedCmd(false), 2000);
   };
 
+  const handleExportBackup = async () => {
+    try {
+      const snapshot = await dbExportSnapshot();
+      const blob = new Blob([JSON.stringify(snapshot)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `pingmesh-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setBackupStatus(`Exported ${snapshot.messages.length} messages.`);
+      setTimeout(() => setBackupStatus(null), 3500);
+    } catch {
+      setBackupStatus('Could not export backup.');
+      setTimeout(() => setBackupStatus(null), 3500);
+    }
+  };
+
+  const handleImportBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(await file.text());
+      const count = await dbImportSnapshot(parsed);
+      setBackupStatus(`Restored ${count} messages. Reloading...`);
+      setTimeout(() => window.location.reload(), 900);
+    } catch {
+      setBackupStatus('Invalid backup JSON file.');
+      setTimeout(() => setBackupStatus(null), 3500);
+    }
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-xs p-0 sm:p-4"
       onClick={onClose}
     >
       <div
-        className="w-full sm:max-w-lg bg-white dark:bg-[#121922] border border-slate-200 dark:border-slate-800 rounded-t-3xl sm:rounded-2xl max-h-[88dvh] flex flex-col shadow-xl"
+        className="w-full sm:max-w-lg bg-white dark:bg-[#121922] border border-slate-200 dark:border-slate-800 rounded-t-3xl sm:rounded-2xl max-h-[88dvh] flex flex-col shadow-xl pb-safe"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 dark:border-slate-800">
@@ -420,11 +459,51 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               </div>
 
+              {/* Offline Backup Export / Restore */}
+              <div className="space-y-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                <p className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Local chat backup (IndexedDB)
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Save all rooms, photos, and voice notes to a JSON file before uninstalling or switching phones.
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={handleExportBackup}
+                    className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs font-medium"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Export Backup
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => importInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    Restore Backup
+                  </button>
+                  <input
+                    ref={importInputRef}
+                    type="file"
+                    accept="application/json,.json"
+                    onChange={handleImportBackup}
+                    className="hidden"
+                  />
+                </div>
+                {backupStatus && (
+                  <p className="text-xs font-medium text-teal-700 dark:text-teal-400">
+                    {backupStatus}
+                  </p>
+                )}
+              </div>
+
               {/* GitHub + APK Export Instructions */}
               <div className="space-y-2 pt-2 border-t border-slate-200 dark:border-slate-800">
                 <div className="flex items-center justify-between">
                   <p className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                    Free GitHub & Android APK build
+                    Automated GitHub Actions APK
                   </p>
                   <button
                     type="button"
@@ -436,7 +515,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </button>
                 </div>
                 <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                  Push this project to GitHub, host it free on Render / Vercel / GitHub Pages, then turn the URL into an APK with <strong>PWABuilder.com</strong> or build natively with Capacitor:
+                  Push this repo to GitHub and GitHub Actions automatically builds the full native Android APK (<strong>PingMesh-Android-APK</strong>). To build locally on your PC:
                 </p>
                 <pre className="p-3 rounded-xl bg-slate-900 text-slate-100 text-[11px] font-mono overflow-x-auto leading-relaxed">
                   {CAPACITOR_CMD}

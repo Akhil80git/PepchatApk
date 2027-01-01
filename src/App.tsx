@@ -28,6 +28,26 @@ import {
   subscribeGunRoom,
 } from './lib/p2p';
 import {
+  dbDequeueOutbox,
+  dbEnqueueOutbox,
+  dbGetAllDrafts,
+  dbGetAllMessages,
+  dbGetAllRooms,
+  dbGetAllUsers,
+  dbGetOutbox,
+  dbPutMessage,
+  dbPutRoom,
+  dbPutUser,
+  dbSaveAllRooms,
+  dbSaveDraft,
+} from './lib/db';
+import {
+  nativeInit,
+  nativeRegisterBackButton,
+  nativeSendNotification,
+  nativeSyncStatusBar,
+} from './lib/native';
+import {
   playMessageChime,
   showBrowserNotification,
   updateTabTitle,
@@ -79,6 +99,7 @@ export default function App() {
   const [messagesByRoom, setMessagesByRoom] = useState<Record<string, ChatMessage[]>>(() =>
     p2pLoadMessagesMap()
   );
+  const [draftsByRoom, setDraftsByRoom] = useState<Record<string, string>>({});
   const [unreadByRoom, setUnreadByRoom] = useState<Record<string, number>>({});
   const [typingByRoom, setTypingByRoom] = useState<Record<string, Record<string, string>>>({});
   const [activeRoomId, setActiveRoomId] = useState<string | null>(
@@ -96,22 +117,22 @@ export default function App() {
   const sessionRef = useRef<AuthSession | null>(session);
   const broadcastRef = useRef<BroadcastChannel | null>(null);
   const typingTimeoutsRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const showCreateGroupRef = useRef(showCreateGroup);
+  const showSettingsRef = useRef(showSettings);
 
   activeRoomRef.current = activeRoomId;
   mutedRef.current = muted;
   roomsRef.current = rooms;
   sessionRef.current = session;
+  showCreateGroupRef.current = showCreateGroup;
+  showSettingsRef.current = showSettings;
 
-  // Persist rooms & messages locally so standalone APK / GitHub Pages retains full history offline
+  // Native Capacitor initialization (StatusBar, SplashScreen, Notifications)
   useEffect(() => {
-    if (rooms.length > 0) p2pSaveRooms(rooms);
-  }, [rooms]);
+    nativeInit(isDark);
+  }, []);
 
-  useEffect(() => {
-    p2pSaveMessagesMap(messagesByRoom);
-  }, [messagesByRoom]);
-
-  // Sync Tailwind v4 dark class on <html>
+  // Sync Tailwind v4 dark class + Native Android StatusBar color
   useEffect(() => {
     const root = document.documentElement;
     if (isDark) root.classList.add('dark');
@@ -121,7 +142,116 @@ export default function App() {
     } catch {
       // ignore
     }
+    nativeSyncStatusBar(isDark);
   }, [isDark]);
+
+  // Native Android hardware back button handling
+  useEffect(() => {
+    return nativeRegisterBackButton(() => {
+      if (showCreateGroupRef.current) {
+        setShowCreateGroup(false);
+        return true;
+      }
+      if (showSettingsRef.current) {
+        setShowSettings(false);
+        return true;
+      }
+      if (activeRoomRef.current && window.innerWidth < 768) {
+        setActiveRoomId(null);
+        return true;
+      }
+      return false;
+    });
+  }, []);
+
+  // Hydrate full IndexedDB history (handles unlimited photos, voice notes, drafts, rooms)
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const [dbUsers, dbRooms, dbMsgs, dbDrafts] = await Promise.all([
+        dbGetAllUsers(),
+        dbGetAllRooms(),
+        dbGetAllMessages(),
+        dbGetAllDrafts(),
+      ]);
+      if (cancelled) return;
+      if (dbUsers.length > 0) {
+        setUsers((prev) => {
+          const map = new Map<string, PublicUser>();
+          for (const u of [...prev, ...dbUsers]) map.set(u.username, u);
+          return Array.from(map.values());
+        });
+      }
+      if (dbRooms.length > 0) {
+        setRooms((prev) => {
+          const map = new Map<string, ChatRoom>();
+          for (const r of [...prev, ...dbRooms]) map.set(r.id, r);
+          return Array.from(map.values());
+        });
+      }
+      if (Object.keys(dbMsgs).length > 0) {
+        setMessagesByRoom((prev) => {
+          const next = { ...prev };
+          for (const [roomId, list] of Object.entries(dbMsgs)) {
+            const byId = new Map<string, ChatMessage>();
+            for (const m of [...(next[roomId] || []), ...list]) byId.set(m.id, m);
+            next[roomId] = Array.from(byId.values()).sort((a, b) => a.timestamp - b.timestamp);
+          }
+          return next;
+        });
+      }
+      if (Object.keys(dbDrafts).length > 0) {
+        setDraftsByRoom(dbDrafts);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Flush offline outbox queue automatically whenever connectivity returns
+  useEffect(() => {
+    const flushOutbox = async () => {
+      if (!navigator.onLine) return;
+      const queued = await dbGetOutbox();
+      for (const msg of queued) {
+        const syncedMsg = { ...msg, synced: true };
+        broadcastToGunMesh(syncedMsg);
+        await dbPutMessage(syncedMsg);
+        await dbDequeueOutbox(msg.id);
+        setMessagesByRoom((prev) => {
+          const list = prev[msg.roomId];
+          if (!list) return prev;
+          return {
+            ...prev,
+            [msg.roomId]: list.map((m) => (m.id === msg.id ? syncedMsg : m)),
+          };
+        });
+      }
+    };
+    flushOutbox();
+    window.addEventListener('online', flushOutbox);
+    return () => window.removeEventListener('online', flushOutbox);
+  }, []);
+
+  // Mirror lightweight rooms + text cache to localStorage as extra backup
+  useEffect(() => {
+    if (rooms.length > 0) {
+      p2pSaveRooms(rooms);
+      dbSaveAllRooms(rooms);
+    }
+  }, [rooms]);
+
+  useEffect(() => {
+    // Store only lightweight messages (no huge base64) in localStorage; full media stays in IndexedDB!
+    const compact: Record<string, ChatMessage[]> = {};
+    for (const [roomId, list] of Object.entries(messagesByRoom)) {
+      compact[roomId] = list
+        .slice(-100)
+        .map((m) => ({ ...m, imageData: undefined, audioData: undefined }));
+    }
+    p2pSaveMessagesMap(compact);
+  }, [messagesByRoom]);
 
   useEffect(() => {
     try {
@@ -131,7 +261,6 @@ export default function App() {
     }
   }, [muted]);
 
-  // Update browser tab unread badge
   useEffect(() => {
     const total = Object.values(unreadByRoom).reduce((a, b) => a + b, 0);
     updateTabTitle(total);
@@ -148,49 +277,62 @@ export default function App() {
     }, 4500);
   }, []);
 
-  const appendMessageIdempotent = useCallback(
+  // Upsert message (supports new arrivals, edits, deletes, and reaction sync!)
+  const upsertMessage = useCallback(
     (msg: ChatMessage) => {
       let wasNew = false;
       setMessagesByRoom((prev) => {
         const list = prev[msg.roomId] || [];
-        if (list.some((m) => m.id === msg.id)) return prev;
+        const existingIdx = list.findIndex((m) => m.id === msg.id);
+        if (existingIdx !== -1) {
+          const existing = list[existingIdx];
+          const shouldUpdate =
+            Boolean(msg.deleted && !existing.deleted) ||
+            (msg.editedAt || 0) > (existing.editedAt || 0) ||
+            JSON.stringify(msg.reactions || {}) !== JSON.stringify(existing.reactions || {});
+          if (!shouldUpdate) return prev;
+          const next = [...list];
+          next[existingIdx] = { ...existing, ...msg };
+          return { ...prev, [msg.roomId]: next };
+        }
         wasNew = true;
         return {
           ...prev,
-          [msg.roomId]: [...list, msg],
+          [msg.roomId]: [...list, msg].sort((a, b) => a.timestamp - b.timestamp),
         };
       });
+
+      dbPutMessage(msg);
 
       setRooms((prev) => {
         const exists = prev.some((r) => r.id === msg.roomId);
         if (!exists && msg.roomId.startsWith('dm:')) {
           const parts = msg.roomId.slice(3).split('::');
           if (parts.length === 2) {
-            return [
-              ...prev,
-              {
-                id: msg.roomId,
-                type: 'dm',
-                name: parts.join(' & '),
-                description: 'Direct private chat',
-                avatarColor: msg.senderColor || '#0F766E',
-                isPrivate: true,
-                createdBy: msg.sender,
-                members: parts,
-                createdAt: msg.timestamp,
-                lastMessageAt: msg.timestamp,
-                lastMessagePreview: msg.text.slice(0, 100),
-                lastMessageSender: msg.senderName,
-              },
-            ];
+            const newRoom: ChatRoom = {
+              id: msg.roomId,
+              type: 'dm',
+              name: parts.join(' & '),
+              description: 'Direct private chat',
+              avatarColor: msg.senderColor || '#0F766E',
+              isPrivate: true,
+              createdBy: msg.sender,
+              members: parts,
+              createdAt: msg.timestamp,
+              lastMessageAt: msg.timestamp,
+              lastMessagePreview: msg.deleted ? 'Message deleted' : msg.text.slice(0, 100),
+              lastMessageSender: msg.senderName,
+            };
+            dbPutRoom(newRoom);
+            return [...prev, newRoom];
           }
         }
         return prev.map((r) =>
-          r.id === msg.roomId
+          r.id === msg.roomId && msg.timestamp >= (r.lastMessageAt || 0)
             ? {
                 ...r,
-                lastMessageAt: Math.max(r.lastMessageAt || 0, msg.timestamp),
-                lastMessagePreview: msg.text.slice(0, 100),
+                lastMessageAt: msg.timestamp,
+                lastMessagePreview: msg.deleted ? 'Message deleted' : msg.text.slice(0, 100),
                 lastMessageSender: msg.senderName,
               }
             : r
@@ -200,7 +342,7 @@ export default function App() {
       const me = sessionRef.current?.user;
       if (me && msg.sender !== me.username) {
         setTimeout(() => {
-          if (!wasNew) return;
+          if (!wasNew || msg.deleted) return;
           const isViewingThis = activeRoomRef.current === msg.roomId && !document.hidden;
           playMessageChime(mutedRef.current);
 
@@ -212,11 +354,15 @@ export default function App() {
             const room = roomsRef.current.find((r) => r.id === msg.roomId);
             const roomLabel = room?.type === 'dm' ? 'Direct message' : room?.name || 'PingMesh';
             if (document.hidden) {
-              showBrowserNotification(
-                `${msg.senderName} (${roomLabel})`,
-                msg.text,
-                () => setActiveRoomId(msg.roomId)
-              );
+              nativeSendNotification(`${msg.senderName} (${roomLabel})`, msg.text).then((sent) => {
+                if (!sent) {
+                  showBrowserNotification(
+                    `${msg.senderName} (${roomLabel})`,
+                    msg.text,
+                    () => setActiveRoomId(msg.roomId)
+                  );
+                }
+              });
             } else {
               pushToast({
                 id: msg.id,
@@ -240,7 +386,7 @@ export default function App() {
     initGunMesh(relays);
   }, [relays]);
 
-  // Same-device instant multi-tab sync (BroadcastChannel — zero server!)
+  // Same-device instant multi-tab sync (BroadcastChannel)
   useEffect(() => {
     if (typeof BroadcastChannel === 'undefined') return;
     const ch = new BroadcastChannel('pingmesh-local-sync');
@@ -248,7 +394,7 @@ export default function App() {
     ch.onmessage = (evt) => {
       const payload = evt.data;
       if (payload?.type === 'chat:message' && payload.message) {
-        appendMessageIdempotent(payload.message as ChatMessage);
+        upsertMessage(payload.message as ChatMessage);
       } else if (payload?.type === 'room:updated' && payload.room) {
         const room = payload.room as ChatRoom;
         setRooms((prev) =>
@@ -256,6 +402,7 @@ export default function App() {
             ? prev.map((r) => (r.id === room.id ? room : r))
             : [...prev, room]
         );
+        dbPutRoom(room);
       } else if (payload?.type === 'chat:typing' && payload.roomId && payload.username) {
         const key = `${payload.roomId}:${payload.username}`;
         const existing = typingTimeoutsRef.current.get(key);
@@ -278,6 +425,7 @@ export default function App() {
         }
       } else if (payload?.type === 'user:heartbeat' && payload.user) {
         const remote = payload.user as PublicUser;
+        dbPutUser(remote);
         setUsers((prev) => {
           const idx = prev.findIndex((u) => u.username === remote.username);
           if (idx === -1) return [...prev, { ...remote, isOnline: true }];
@@ -285,26 +433,15 @@ export default function App() {
           next[idx] = { ...prev[idx], ...remote, isOnline: true, lastSeen: Date.now() };
           return next;
         });
-      } else if (payload?.type === 'chat:reaction' && payload.roomId && payload.messageId) {
-        setMessagesByRoom((prev) => {
-          const list = prev[payload.roomId];
-          if (!list) return prev;
-          return {
-            ...prev,
-            [payload.roomId]: list.map((m) =>
-              m.id === payload.messageId ? { ...m, reactions: payload.reactions || {} } : m
-            ),
-          };
-        });
       }
     };
     return () => {
       ch.close();
       broadcastRef.current = null;
     };
-  }, [appendMessageIdempotent]);
+  }, [upsertMessage]);
 
-  // Decentralized Gun.js presence heartbeat, user directory & public group sync (zero backend!)
+  // Decentralized Gun.js presence heartbeat, user directory & public group sync
   useEffect(() => {
     if (!session) return;
 
@@ -316,6 +453,7 @@ export default function App() {
       }
       return Array.from(map.values());
     });
+    dbPutUser(session.user);
 
     const sendHeartbeat = () => {
       if (!sessionRef.current?.user) return;
@@ -329,7 +467,6 @@ export default function App() {
     sendHeartbeat();
     const heartbeat = setInterval(sendHeartbeat, 20000);
 
-    // Periodically refresh online/offline computed from lastSeen
     const presenceSweep = setInterval(() => {
       const now = Date.now();
       setUsers((prev) =>
@@ -344,6 +481,7 @@ export default function App() {
     }, 15000);
 
     const unsubUsers = p2pSubscribeUsers((remoteUser) => {
+      dbPutUser(remoteUser);
       setUsers((prev) => {
         const idx = prev.findIndex((u) => u.username === remoteUser.username);
         if (idx === -1) return [...prev, remoteUser];
@@ -365,6 +503,7 @@ export default function App() {
 
     const unsubGroups = p2pSubscribeGroups((remoteRoom) => {
       if (remoteRoom.isPrivate && !remoteRoom.members.includes(session.user.username)) return;
+      dbPutRoom(remoteRoom);
       setRooms((prev) => (prev.some((r) => r.id === remoteRoom.id) ? prev : [...prev, remoteRoom]));
     });
 
@@ -376,18 +515,18 @@ export default function App() {
     };
   }, [session?.token]);
 
-  // Subscribe Gun.js P2P mesh for active room + Global Lounge
+  // Subscribe Gun.js P2P mesh for Global Lounge + active room
   useEffect(() => {
     if (!session) return;
     const unsubs: Array<() => void> = [];
-    unsubs.push(subscribeGunRoom(GLOBAL_ROOM_ID, appendMessageIdempotent));
+    unsubs.push(subscribeGunRoom(GLOBAL_ROOM_ID, upsertMessage));
     if (activeRoomId && activeRoomId !== GLOBAL_ROOM_ID) {
-      unsubs.push(subscribeGunRoom(activeRoomId, appendMessageIdempotent));
+      unsubs.push(subscribeGunRoom(activeRoomId, upsertMessage));
     }
     return () => {
       for (const fn of unsubs) fn();
     };
-  }, [activeRoomId, session?.token, appendMessageIdempotent]);
+  }, [activeRoomId, session?.token, upsertMessage]);
 
   const handleSelectRoom = useCallback((roomId: string | null) => {
     setActiveRoomId(roomId);
@@ -401,6 +540,16 @@ export default function App() {
     }
   }, []);
 
+  const handleDraftChange = useCallback((roomId: string, text: string) => {
+    setDraftsByRoom((prev) => {
+      const next = { ...prev };
+      if (text.trim()) next[roomId] = text;
+      else delete next[roomId];
+      return next;
+    });
+    dbSaveDraft(roomId, text);
+  }, []);
+
   const handleAuthenticated = useCallback((nextSession: AuthSession) => {
     try {
       localStorage.setItem(SESSION_KEY, JSON.stringify(nextSession));
@@ -408,6 +557,7 @@ export default function App() {
       // ignore
     }
     setSession(nextSession);
+    dbPutUser(nextSession.user);
     setUsers((prev) => {
       if (prev.some((u) => u.username === nextSession.user.username)) return prev;
       return [...prev, { ...nextSession.user, isOnline: true }];
@@ -435,23 +585,22 @@ export default function App() {
       setRooms((prev) => {
         if (prev.some((r) => r.id === expectedId)) return prev;
         const now = Date.now();
-        return [
-          ...prev,
-          {
-            id: expectedId,
-            type: 'dm',
-            name: `${session.user.username} & ${targetUsername}`,
-            description: 'Direct private chat',
-            avatarColor: '#0F766E',
-            isPrivate: true,
-            createdBy: session.user.username,
-            members: [session.user.username, targetUsername].sort(),
-            createdAt: now,
-            lastMessageAt: now,
-            lastMessagePreview: '',
-            lastMessageSender: '',
-          },
-        ];
+        const dmRoom: ChatRoom = {
+          id: expectedId,
+          type: 'dm',
+          name: `${session.user.username} & ${targetUsername}`,
+          description: 'Direct private chat',
+          avatarColor: '#0F766E',
+          isPrivate: true,
+          createdBy: session.user.username,
+          members: [session.user.username, targetUsername].sort(),
+          createdAt: now,
+          lastMessageAt: now,
+          lastMessagePreview: '',
+          lastMessageSender: '',
+        };
+        dbPutRoom(dmRoom);
+        return [...prev, dmRoom];
       });
       handleSelectRoom(expectedId);
     },
@@ -459,28 +608,97 @@ export default function App() {
   );
 
   const handleSendMessage = useCallback(
-    (roomId: string, text: string, replyTo?: ReplyRef) => {
+    (
+      roomId: string,
+      payload: {
+        text: string;
+        kind?: 'text' | 'image' | 'audio';
+        imageData?: string;
+        audioData?: string;
+        audioDuration?: number;
+        replyTo?: ReplyRef;
+      }
+    ) => {
       if (!session) return;
       const id = genId();
+      const onlineNow = navigator.onLine;
       const message: ChatMessage = {
         id,
         roomId,
         sender: session.user.username,
         senderName: session.user.displayName,
         senderColor: session.user.avatarColor,
-        text,
+        text: payload.text,
+        kind: payload.kind || 'text',
+        imageData: payload.imageData,
+        audioData: payload.audioData,
+        audioDuration: payload.audioDuration,
         timestamp: Date.now(),
-        replyTo,
+        replyTo: payload.replyTo,
         reactions: {},
+        synced: onlineNow,
         transport: 'p2p',
       };
 
-      appendMessageIdempotent(message);
-      broadcastToGunMesh(message);
+      upsertMessage(message);
       broadcastRef.current?.postMessage({ type: 'chat:message', message });
+
+      if (onlineNow) {
+        broadcastToGunMesh(message);
+      } else {
+        dbEnqueueOutbox(message);
+      }
     },
-    [session, appendMessageIdempotent]
+    [session, upsertMessage]
   );
+
+  const handleEditMessage = useCallback(
+    (roomId: string, messageId: string, newText: string) => {
+      setMessagesByRoom((prev) => {
+        const list = prev[roomId];
+        if (!list) return prev;
+        const target = list.find((m) => m.id === messageId);
+        if (!target) return prev;
+        const updated: ChatMessage = {
+          ...target,
+          text: newText,
+          editedAt: Date.now(),
+        };
+        dbPutMessage(updated);
+        broadcastToGunMesh(updated);
+        broadcastRef.current?.postMessage({ type: 'chat:message', message: updated });
+        return {
+          ...prev,
+          [roomId]: list.map((m) => (m.id === messageId ? updated : m)),
+        };
+      });
+    },
+    []
+  );
+
+  const handleDeleteMessage = useCallback((roomId: string, messageId: string) => {
+    setMessagesByRoom((prev) => {
+      const list = prev[roomId];
+      if (!list) return prev;
+      const target = list.find((m) => m.id === messageId);
+      if (!target) return prev;
+      const updated: ChatMessage = {
+        ...target,
+        text: 'This message was deleted',
+        imageData: undefined,
+        audioData: undefined,
+        deleted: true,
+        editedAt: Date.now(),
+      };
+      dbPutMessage(updated);
+      broadcastToGunMesh(updated);
+      broadcastRef.current?.postMessage({ type: 'chat:message', message: updated });
+      return {
+        ...prev,
+        [roomId]: list.map((m) => (m.id === messageId ? updated : m)),
+      };
+    });
+  }, []);
 
   const handleToggleReaction = useCallback(
     (roomId: string, messageId: string, emoji: string) => {
@@ -488,32 +706,40 @@ export default function App() {
       setMessagesByRoom((prev) => {
         const list = prev[roomId];
         if (!list) return prev;
+        const target = list.find((m) => m.id === messageId);
+        if (!target) return prev;
+        const reactions = { ...(target.reactions || {}) };
+        const cur = reactions[emoji] || [];
+        if (cur.includes(session.user.username)) {
+          const next = cur.filter((u) => u !== session.user.username);
+          if (next.length === 0) delete reactions[emoji];
+          else reactions[emoji] = next;
+        } else {
+          reactions[emoji] = [...cur, session.user.username];
+        }
+        const updated: ChatMessage = { ...target, reactions };
+        dbPutMessage(updated);
+        broadcastToGunMesh(updated);
+        broadcastRef.current?.postMessage({ type: 'chat:message', message: updated });
         return {
           ...prev,
-          [roomId]: list.map((m) => {
-            if (m.id !== messageId) return m;
-            const reactions = { ...(m.reactions || {}) };
-            const cur = reactions[emoji] || [];
-            if (cur.includes(session.user.username)) {
-              const next = cur.filter((u) => u !== session.user.username);
-              if (next.length === 0) delete reactions[emoji];
-              else reactions[emoji] = next;
-            } else {
-              reactions[emoji] = [...cur, session.user.username];
-            }
-            broadcastRef.current?.postMessage({
-              type: 'chat:reaction',
-              roomId,
-              messageId,
-              reactions,
-            });
-            return { ...m, reactions };
-          }),
+          [roomId]: list.map((m) => (m.id === messageId ? updated : m)),
         };
       });
     },
     [session]
   );
+
+  const handleTogglePinRoom = useCallback((roomId: string) => {
+    setRooms((prev) =>
+      prev.map((r) => {
+        if (r.id !== roomId) return r;
+        const updated = { ...r, isPinned: !r.isPinned };
+        dbPutRoom(updated);
+        return updated;
+      })
+    );
+  }, []);
 
   const handleTyping = useCallback(
     (roomId: string, isTyping: boolean) => {
@@ -554,6 +780,7 @@ export default function App() {
         lastMessageSender: session.user.username,
       };
       setRooms((prev) => [...prev, newRoom]);
+      dbPutRoom(newRoom);
       p2pPublishGroup(newRoom);
       broadcastRef.current?.postMessage({ type: 'room:updated', room: newRoom });
       setActiveRoomId(newRoom.id);
@@ -568,6 +795,7 @@ export default function App() {
         prev.map((r) => {
           if (r.id === roomId && !r.members.includes(session.user.username)) {
             const updated = { ...r, members: [...r.members, session.user.username] };
+            dbPutRoom(updated);
             p2pPublishGroup(updated);
             return updated;
           }
@@ -583,6 +811,7 @@ export default function App() {
       prev.map((r) => {
         if (r.id === roomId && !r.members.includes(username)) {
           const updated = { ...r, members: [...r.members, username] };
+          dbPutRoom(updated);
           p2pPublishGroup(updated);
           return updated;
         }
@@ -622,6 +851,7 @@ export default function App() {
       const nextSession = { ...session, user: updatedUser };
       setSession(nextSession);
       localStorage.setItem(SESSION_KEY, JSON.stringify(nextSession));
+      dbPutUser(updatedUser);
       setUsers((prev) =>
         prev.map((u) => (u.username === updatedUser.username ? updatedUser : u))
       );
@@ -663,13 +893,18 @@ export default function App() {
         users={users}
         rooms={rooms}
         messagesByRoom={messagesByRoom}
+        draftsByRoom={draftsByRoom}
         unreadByRoom={unreadByRoom}
         typingByRoom={typingByRoom}
         activeRoomId={activeRoomId}
         onSelectRoom={handleSelectRoom}
+        onDraftChange={handleDraftChange}
         onOpenDm={handleOpenDm}
         onSendMessage={handleSendMessage}
+        onEditMessage={handleEditMessage}
+        onDeleteMessage={handleDeleteMessage}
         onToggleReaction={handleToggleReaction}
+        onTogglePinRoom={handleTogglePinRoom}
         onTyping={handleTyping}
         onOpenCreateGroup={() => setShowCreateGroup(true)}
         onJoinGroup={handleJoinGroup}
