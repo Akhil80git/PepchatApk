@@ -1,0 +1,130 @@
+name: Build Android APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      relay_url:
+        description: 'Optional backend/relay URL (e.g. https://your-app.onrender.com)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Build PingMesh APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Build web app (dist/)
+        env:
+          VITE_RELAY_URL: ${{ github.event.inputs.relay_url || vars.RELAY_URL || '' }}
+        run: npm run build
+
+      - name: Install Capacitor & generate Android project
+        run: |
+          npm install --no-save --legacy-peer-deps @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
+          rm -rf android
+          npx cap add android
+
+      - name: Apply PingMesh launcher icons & app permissions
+        run: |
+          python3 -m pip install --break-system-packages --quiet pillow || python3 -m pip install --quiet pillow || true
+          python3 - <<'EOF'
+          import os, shutil
+
+          src = "public/pwa-512x512.png"
+          fallback = "public/pwa-192x192.png"
+          sizes = {
+              "mipmap-mdpi": 48,
+              "mipmap-hdpi": 72,
+              "mipmap-xhdpi": 96,
+              "mipmap-xxhdpi": 144,
+              "mipmap-xxxhdpi": 192,
+          }
+
+          try:
+              from PIL import Image
+              img = Image.open(src).convert("RGBA")
+              for folder, px in sizes.items():
+                  out_dir = os.path.join("android/app/src/main/res", folder)
+                  os.makedirs(out_dir, exist_ok=True)
+                  resized = img.resize((px, px), Image.Resampling.LANCZOS)
+                  for name in ("ic_launcher.png", "ic_launcher_round.png", "ic_launcher_foreground.png"):
+                      resized.save(os.path.join(out_dir, name))
+              print("Launcher icons generated with Pillow.")
+          except Exception as e:
+              print("Falling back to pre-built PNG icon:", e)
+              if os.path.exists(fallback):
+                  for folder in sizes:
+                      out_dir = os.path.join("android/app/src/main/res", folder)
+                      os.makedirs(out_dir, exist_ok=True)
+                      for name in ("ic_launcher.png", "ic_launcher_round.png", "ic_launcher_foreground.png"):
+                          shutil.copy2(fallback, os.path.join(out_dir, name))
+
+          manifest_path = "android/app/src/main/AndroidManifest.xml"
+          if os.path.exists(manifest_path):
+              with open(manifest_path, "r") as f:
+                  xml = f.read()
+              if "usesCleartextTraffic" not in xml:
+                  xml = xml.replace("<application", '<application android:usesCleartextTraffic="true"', 1)
+              with open(manifest_path, "w") as f:
+                  f.write(xml)
+          EOF
+
+      - name: Sync Capacitor web assets to Android
+        run: npx cap sync android
+
+      - name: Build Debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Prepare APK artifact
+        run: |
+          mkdir -p apk-output
+          cp android/app/build/outputs/apk/debug/app-debug.apk apk-output/PingMesh.apk
+          ls -lh apk-output/PingMesh.apk
+
+      - name: Upload APK Artifact (Download from Actions tab)
+        uses: actions/upload-artifact@v4
+        with:
+          name: PingMesh-Android-APK
+          path: apk-output/PingMesh.apk
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Attach APK to GitHub Release (on version tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: apk-output/PingMesh.apk
+          generate_release_notes: true
